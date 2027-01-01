@@ -79,7 +79,7 @@ pub use onecat_sys::ffi::{
     OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatHadamard128Desc,
     OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
     OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
-    OnecatHcTransitionDesc, OnecatKdaRecurrentDesc, OnecatKvBlockTransferDesc,
+    OnecatHcTransitionDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatKvBlockTransferDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
     OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
     OnecatMgvNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,

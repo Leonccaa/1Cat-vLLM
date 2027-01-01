@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20404u,
-                "expected 1CatRT 2.0.0 ABI 20404");
+  static_assert(ONECAT_ABI_VERSION == 20405u,
+                "expected 1CatRT 2.0.0 ABI 20405");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -118,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 183u) {
-    std::fprintf(stderr, "[FAIL] expected 183 guarded ABI structs, got %zu\n",
+  if (num_structs != 184u) {
+    std::fprintf(stderr, "[FAIL] expected 184 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -258,6 +258,17 @@ int main() {
   static_assert(sizeof(OnecatGemmFp8Qpn8StridedDpDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommQkvRecvSplitRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
+  static_assert(offsetof(OnecatKdaRecurrentDesc, replay_lens) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_inputs) + sizeof(void*) &&
+                    offsetof(OnecatKdaRecurrentDesc, replay_sides) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_lens) + sizeof(void*),
+                "OnecatKdaRecurrentDesc: replay_inputs, replay_lens, replay_sides are consecutive");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_lens) ==
+                    offsetof(OnecatSconvStepDesc, replay_inputs) + sizeof(void*),
+                "OnecatSconvStepDesc::replay_lens must follow replay_inputs");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_capacity) ==
+                    offsetof(OnecatSconvStepDesc, kernel_size) + sizeof(int32_t),
+                "OnecatSconvStepDesc::replay_capacity must follow kernel_size");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

@@ -1310,18 +1310,19 @@ bool test_inkling2_ops(OnecatSession sess, OnecatStream stream) {
       CHECK_OK(copy_h2d(d_sl.ptr, slots, stream));
       CHECK_OK(copy_h2d(d_qsl.ptr, qsl, stream));
 
-      OnecatSconvStepDesc sd{d_in.ptr,
-                             d_w.ptr,
-                             d_b.ptr,
-                             d_st.ptr,
-                             static_cast<const int32_t*>(d_sl.ptr),
-                             static_cast<const int32_t*>(d_qsl.ptr),
-                             d_out.ptr,
-                             n_seqs,
-                             n_toks,
-                             C,
-                             K,
-                             true};
+      OnecatSconvStepDesc sd{};
+      sd.input = d_in.ptr;
+      sd.weight = d_w.ptr;
+      sd.bias = d_b.ptr;
+      sd.conv_state = d_st.ptr;
+      sd.state_slots = static_cast<const int32_t*>(d_sl.ptr);
+      sd.query_start_loc = static_cast<const int32_t*>(d_qsl.ptr);
+      sd.output = d_out.ptr;
+      sd.num_seqs = n_seqs;
+      sd.num_tokens = n_toks;
+      sd.channels = C;
+      sd.kernel_size = K;
+      sd.apply_silu = true;
       for (int i = 0; i < 10; ++i)
         CHECK_OK(onecat_sconv_forward(sess, &sd, stream));
       constexpr int kIters = 100;

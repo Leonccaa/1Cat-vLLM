@@ -84,16 +84,29 @@ typedef struct OnecatSconvStepDesc {
   const int32_t* state_slots;  // [num_seqs]
   const int32_t* query_start_loc;  // [num_seqs + 1]
   void* output;                    // [num_tokens, channels] FP16
+  // Speculative verify (kernel_size 4 only; NULL = plain step that advances conv_state):
+  // `[max_slots]` slots of `onecat_sconv_replay_slot_bytes` holding the inputs of the last verify.
+  // The step first shifts `replay_lens[seq]` of them into conv_state, then convolves its own
+  // tokens without touching conv_state and records them for the next step. A step without tokens
+  // only replays. Contract: 0 <= replay_lens[seq] <= replay_capacity and at most replay_capacity
+  // tokens per sequence; the kernel traps otherwise (a verify cannot report an error from the
+  // device, and recording fewer tokens than the caller will replay would lose them silently).
+  void* replay_inputs;
+  const int32_t* replay_lens;  // [num_seqs], at most replay_capacity
   int32_t num_seqs;
   int32_t num_tokens;
   int32_t channels;
   int32_t kernel_size;
+  int32_t replay_capacity;  // tokens a sequence may verify in one step
   bool apply_silu;
 } OnecatSconvStepDesc;
 
 OnecatStatus onecat_sconv_forward(OnecatSession sess,
                                   const OnecatSconvStepDesc* desc,
                                   OnecatStream stream);
+
+// Bytes of one slot of OnecatSconvStepDesc::replay_inputs (0 for non-positive arguments).
+size_t onecat_sconv_replay_slot_bytes(int32_t channels, int32_t capacity);
 
 OnecatStatus onecat_attn_res_blend_fp16(const void* prev, const void* cur,
                                         const void* alpha, void* out,
@@ -307,12 +320,30 @@ typedef struct OnecatKdaRecurrentDesc {
   const int32_t* state_slots;      // [num_seqs] (negative slot: sequence skipped)
   const int32_t* query_start_loc;  // [num_seqs + 1]
   void* output;          // [num_tokens, num_heads, head_dim] FP32
+  // Speculative verify (NULL = plain step that writes the state back): `[max_slots]` slots of
+  // `onecat_kda_replay_slot_bytes` holding the inputs of the last verify in two sides. The step
+  // first replays `replay_lens[seq]` tokens from side `replay_sides[seq]` and writes that state
+  // back, then runs its own tokens without writing the state and records their inputs into the
+  // other side. A step without tokens only replays (qkv, g_raw, beta_raw and output may be NULL).
+  // Contract: 0 <= replay_lens[seq] <= replay_capacity and at most replay_capacity tokens per
+  // sequence; the kernel traps otherwise (see OnecatSconvStepDesc).
+  void* replay_inputs;
+  const int32_t* replay_lens;   // [num_seqs], at most replay_capacity
+  const int32_t* replay_sides;  // [num_seqs], 0 or 1
   int32_t num_seqs;
   int32_t num_tokens;
   int32_t num_heads;
   int32_t head_dim;         // must be 128
   int32_t qkv_row_stride;   // elements between two tokens of `qkv`
   int32_t beta_row_stride;  // elements between two tokens of `beta_raw`
+  int32_t replay_capacity;  // tokens a sequence may verify in one step
+  // 0: every token of every sequence. ONECAT_KDA_CHUNK_TOKENS: onecat_kda_chunk_prefill_forward ran before
+  // on the same step and computed the leading full chunks of every sequence that has at least
+  // ONECAT_KDA_CHUNK_MIN_CHUNKS of them; this call computes the tokens after those chunks and every
+  // token of the other sequences. Any other value and a verify step with a non-zero value are rejected.
+  // When onecat_kda_chunk_count() returns 0 chunks, launch the recurrent kernel with chunk_tokens = 0. With
+  // ONECAT_KDA_CHUNK_TOKENS it would skip full chunks that nobody computed.
+  int32_t chunk_tokens;
   float lower_bound;        // gate floor, e.g. -5.0
   float scale;              // query scale, head_dim^-0.5
 } OnecatKdaRecurrentDesc;
@@ -320,12 +351,142 @@ typedef struct OnecatKdaRecurrentDesc {
 OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
                                           OnecatStream stream);
 
+// Bytes of one slot of OnecatKdaRecurrentDesc::replay_inputs (0 for non-positive arguments).
+size_t onecat_kda_replay_slot_bytes(int32_t num_heads, int32_t capacity);
+
 // out = rms_norm(x) * weight * sigmoid(gate) per row of 128 values (the KDA head size):
 // x FP32 [num_rows, 128], gate FP16 [num_rows, 128], weight FP16 [128], out FP16 [num_rows, 128].
 OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
                                       const void* weight, void* out,
                                       int32_t num_rows, float eps,
                                       OnecatStream stream);
+
+// ---- KDA chunked prefill (WY form, chunk 64): same maths as the recurrent kernel ----
+// Tokens of one chunk, and the full chunks a sequence needs in a step to take the chunk kernel. The chunk
+// kernel computes the full chunks of every sequence that has at least ONECAT_KDA_CHUNK_MIN_CHUNKS of
+// them in the step, counted from the first token of the sequence in the step; the tokens after the last
+// full chunk, and every token of a shorter sequence, are left to onecat_kda_recurrent_forward with
+// `chunk_tokens` set, on the same step after this call. A sequence of a single chunk stays on the
+// recurrent kernel because the chunk kernel does not win there: next to many other sequences the round
+// trip of its state costs what the chunk saves.
+//
+// Mixed steps. The recurrent kernel works on the sequences of a step side by side, the chunk kernel and
+// the recurrent launch for the rest run one after the other. So a step that also holds a shorter sequence
+// is slower on the two launches than on the recurrent kernel alone while its chunked sequences are short.
+// onecat_kda_chunk_count() therefore leaves such a step to the recurrent kernel unless its longest
+// sequence has at least ONECAT_KDA_CHUNK_MIXED_CHUNKS full chunks (test_kda_chunk --bench times both
+// sides of this rule). Without shorter sequences the choice for a sequence is its own: a step that is cut
+// at a multiple of 64 tokens of a sequence, with at least ONECAT_KDA_CHUNK_MIN_CHUNKS chunks on either
+// side, gives the bits of the uncut step.
+//
+// When onecat_kda_chunk_count() returns 0 chunks, launch the recurrent kernel with chunk_tokens = 0. With
+// ONECAT_KDA_CHUNK_TOKENS it would skip full chunks that nobody computed.
+#define ONECAT_KDA_CHUNK_TOKENS 64
+#define ONECAT_KDA_CHUNK_MIN_CHUNKS 2
+#define ONECAT_KDA_CHUNK_MIXED_CHUNKS 8
+
+// Precision: every operand of the tensor-core products is a pair of two FP16 numbers (x = hi + lo / 2^11,
+// 22 bits) and the sums are FP32, so the kernel stays at the FP32 rounding level of the recurrent kernel
+// (test_kda_chunk measures both against an FP64 model); the two kernels are not bit-identical. The gate
+// floor must lie in [-5.4, 0], the range the chunk kernel is specified and tested for; a lower floor is
+// rejected, there is no silent fallback.
+//
+// The chunks of a call are numbered sequence after sequence and processed in windows of `window_chunks`
+// chunks; the workspace holds the operands of one window, and after the call those of the last one. A
+// sequence that spans windows passes its state through `ssm_state` in FP32, so the window changes no bit
+// of the result: it only trades workspace for a launch pair per window (a window of at least
+// num_tokens / 64 chunks is the whole call).
+//
+// Workspace (bytes, every section starts on a 256-byte boundary, H = num_heads, C = min(window_chunks,
+// num_tokens / 64) chunks of a window, T = 64 * C token rows in the order of the chunks). Each of the five
+// operand sections is followed by a section of the same shape with the low halves of the pairs:
+//   g_cum   FP32 [C, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units, of the
+//                             LAST token of every chunk (the one row the recurrence reads), one entry per
+//                             chunk of the window in order, unused entries are left as they were. The gate
+//                             cumsum (FP64), beta and the L2-normalised q and k stay in shared memory of
+//                             the prep kernel
+//   a_bar   FP16 [H, T, 64]   A_bar = (I + A)^-1 diag(beta) per chunk (lower triangle incl. diagonal, else 0),
+//                             clamped to the FP16 range; A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]),
+//                             i > j (row = token of a chunk, column = token within the chunk; A is formed in
+//                             FP32 in shared memory and not stored)
+//   p_mat   FP16 [H, T, 64]   Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0, clamped
+//   k_tilde FP16 [H, T, 128]  k * 2^G
+//   q_tilde FP16 [H, T, 128]  q * 2^G
+//   k_gate  FP16 [H, T, 128]  k * 2^(G_last - G), G_last = G of the last token of the chunk
+//   sequences int32 [C, 4]    the sequences of the window in order, for the recurrence: sequence, its chunks
+//                             [begin, end) that lie in the window (counted in the sequence) and the place of
+//                             the first of them in the window; -1 as sequence where the window holds fewer
+//                             sequences than the recurrence has rows for it
+// onecat_kda_chunk_workspace_bytes() is the single source of this formula. Rows of a sequence with a
+// negative slot are not written (as in the recurrent kernel).
+//
+// The forward runs, per window, one prep kernel (gate, normalisation, intra-chunk matrices, inversion) and
+// the tensor-core recurrence over the chunks (on the tensor cores of the library's architecture, with
+// 86656 bytes of dynamic shared memory per block in lib1cat_sm70.so and 62080 in lib1cat_sm75.so). `output` receives the FP32 [num_tokens, num_heads, head_dim] rows
+// of the chunks it computes (the other rows stay untouched), `ssm_state` of the slots of those sequences
+// is updated in place.
+//
+// The grids are sized on the host, which cannot read `query_start_loc`: the caller, who built that table,
+// says how many sequences the kernel takes and how many chunks they have (`num_chunk_seqs`, `num_chunks`,
+// from onecat_kda_chunk_count() over its host copy of the table). Both are upper bounds: a block that
+// finds no chunk or no sequence leaves, so a bound above the count costs block launches and nothing else,
+// while chunks past a bound below the count are not computed. A call with `num_chunks` 0 launches
+// nothing, so a caller that counts launches the kernels only where they have work.
+//
+// `qkv` and `workspace` must be 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte
+// vectors), `dt_bias` 16-byte, `g_raw` and `output` 8-byte aligned (read as float4 and as four halves,
+// written as float2).
+typedef struct OnecatKdaChunkDesc {
+  const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
+  const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input
+  const void* beta_raw;  // [num_tokens, num_heads] FP16 pre-sigmoid beta
+  const void* a_log;     // [num_heads] FP32
+  const void* dt_bias;   // [num_heads * head_dim] FP32
+  void* ssm_state;       // [max_slots, num_heads, head_dim (V), head_dim (K)] FP32, updated in place
+  const int32_t* state_slots;      // [num_seqs] (negative slot: sequence skipped)
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  void* output;          // [num_tokens, num_heads, head_dim] FP32
+  void* workspace;       // device scratch, layout above
+  size_t workspace_bytes;  // must be >= onecat_kda_chunk_workspace_bytes()
+  int32_t num_seqs;
+  int32_t num_tokens;
+  int32_t num_heads;
+  int32_t head_dim;         // must be 128
+  int32_t qkv_row_stride;   // elements between two tokens of `qkv`
+  int32_t beta_row_stride;  // elements between two tokens of `beta_raw`
+  int32_t window_chunks;    // chunks of a window, at least 1
+  int32_t num_chunk_seqs;   // sequences with at least ONECAT_KDA_CHUNK_MIN_CHUNKS full chunks (not below)
+  int32_t num_chunks;       // the full chunks of those sequences in total (not below)
+  float lower_bound;        // gate floor, e.g. -5.0; must be >= -5.4
+  float scale;              // query scale, head_dim^-0.5
+} OnecatKdaChunkDesc;
+
+OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
+                                              OnecatStream stream);
+
+// What a step hands onecat_kda_chunk_prefill_forward, counted on the host from the caller's copy of
+// `query_start_loc` ([num_seqs + 1], not decreasing): the sequences with at least
+// ONECAT_KDA_CHUNK_MIN_CHUNKS full chunks and the full chunks of those sequences in total
+// (OnecatKdaChunkDesc::num_chunk_seqs and num_chunks), both 0 for a mixed step the recurrent kernel is
+// faster on (above). The tokens outside those chunks,
+// query_start_loc[num_seqs] - query_start_loc[0] - 64 * num_chunks of them, are the recurrent kernel's.
+OnecatStatus onecat_kda_chunk_count(const int32_t* query_start_loc, int32_t num_seqs,
+                                    int32_t* num_chunk_seqs, int32_t* num_chunks);
+
+// 1 when the library runs onecat_kda_chunk_prefill_forward, which lib1cat_sm70.so and lib1cat_sm75.so do.
+// A library without the chunk kernel (sm80, sm86) returns 0 and its forward answers ONECAT_ERR_UNSUPPORTED;
+// its callers compute every token with onecat_kda_recurrent_forward.
+int32_t onecat_kda_chunk_prefill_available(void);
+
+// Bytes of `workspace` for a call over `num_tokens` tokens in total (all sequences) in windows of
+// `window_chunks` chunks; 0 for non-positive arguments and for a call of fewer than
+// ONECAT_KDA_CHUNK_MIN_CHUNKS * 64 tokens, which the forward never launches for.
+size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_heads, int32_t window_chunks);
+
+// The largest `window_chunks` a workspace of `workspace_bytes` holds; 0 when it holds no chunk or
+// `num_heads` is not positive. The inverse of onecat_kda_chunk_workspace_bytes() for a call that is longer
+// than the window.
+int32_t onecat_kda_chunk_window_chunks(size_t workspace_bytes, int32_t num_heads);
 
 #ifdef __cplusplus
 }

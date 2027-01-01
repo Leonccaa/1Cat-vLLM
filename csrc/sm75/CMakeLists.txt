@@ -163,6 +163,8 @@ onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.c
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm75_add_test(test_qsa_index_rope "${ONECAT_CORE_DIR}/tests/test_qsa_index_rope.cu")
 onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recurrent.cu")
+onecat_sm75_add_test(test_kda_spec "${ONECAT_CORE_DIR}/tests/test_kda_spec.cu")
+onecat_sm75_add_test(test_kda_chunk "${ONECAT_CORE_DIR}/tests/test_kda_chunk.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm75_add_test(test_gemm_head_batched_skinny "${ONECAT_CORE_DIR}/tests/test_gemm_head_batched_skinny.cu")
 onecat_sm75_add_test(test_pooled_key_head_batched "${ONECAT_CORE_DIR}/tests/test_pooled_key_head_batched.cu")

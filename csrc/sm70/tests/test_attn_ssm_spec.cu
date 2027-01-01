@@ -2966,7 +2966,8 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
 bool run_gdn_chunked_wy_case(OnecatSession sess, OnecatStream st,
                              const char* label,
                              const std::vector<int32_t>& seq_lens,
-                             bool run_cpu_fp64, bool bench_timing) {
+                             bool run_cpu_fp64, bool bench_timing,
+                             int32_t nan_token = -1) {
   const int32_t num_seqs = static_cast<int32_t>(seq_lens.size());
   const int32_t num_k_heads = 4;
   const int32_t num_v_heads = 12;
@@ -3005,6 +3006,8 @@ bool run_gdn_chunked_wy_case(OnecatSession sess, OnecatStream st,
   for (auto& x : h_z) x = __float2half(dist(rng));
   for (auto& x : h_b) x = __float2half(dist(rng));
   for (auto& x : h_a) x = __float2half(dist(rng));
+  // A NaN gate of head 0 makes the state of that head NaN from this token on.
+  if (nan_token >= 0) h_b[static_cast<size_t>(nan_token) * num_v_heads] = __ushort_as_half(0x7E00);
   for (auto& x : h_cw) x = __float2half(0.35f * dist(rng));
   for (auto& x : h_cb) x = __float2half(0.1f * dist(rng));
   for (auto& x : h_nw) x = __float2half(1.0f + 0.15f * dist(rng));
@@ -3090,6 +3093,21 @@ bool run_gdn_chunked_wy_case(OnecatSession sess, OnecatStream st,
   CHECK_TRUE(d_cs_seq.download(cs_seq, st), "dl cs_seq");
   CHECK_TRUE(d_ss_wy.download(ss_wy_f, st), "dl ss_wy");
   CHECK_TRUE(d_ss_seq.download(ss_seq_f, st), "dl ss_seq");
+
+  if (nan_token >= 0) {
+    // One direction only: on the chunked path a NaN may also reach earlier tokens of its chunk.
+    size_t nans = 0, lost = 0;
+    for (size_t i = 0; i < got_seq_h.size(); ++i) {
+      if (!std::isnan(__half2float(got_seq_h[i]))) continue;
+      ++nans;
+      lost += std::isnan(__half2float(got_wy_h[i])) ? 0 : 1;
+    }
+    std::printf("       %s: %zu NaN outputs on the sequential path, %zu of them not NaN on the chunked one\n",
+                label, nans, lost);
+    CHECK_TRUE(nans > 0, "a NaN gate must reach the sequential output");
+    CHECK_TRUE(lost == 0, "the chunk kernels must not turn a NaN into a number");
+    return true;
+  }
 
   std::vector<double> wy_out(got_wy_h.size()), seq_out(got_seq_h.size());
   for (size_t i = 0; i < got_wy_h.size(); ++i) {
@@ -3767,6 +3785,10 @@ bool test_gdn_chunked_wy_prefill(OnecatSession sess, OnecatStream st) {
       "HMMA884)\n");
   if (!run_gdn_chunked_wy_case(sess, st, "multi-seq {137, 73}", {137, 73}, true,
                                false))
+    return false;
+  // Token 5 lies in the first of three chunks: the later ones also start from a state of NaNs.
+  if (!run_gdn_chunked_wy_case(sess, st, "NaN gate, seq_len=137", {137}, false,
+                               false, 5))
     return false;
   if (!run_gdn_chunked_wy_case(sess, st, "prefill seq_len=512", {512}, true,
                                true))

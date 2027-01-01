@@ -88,6 +88,41 @@ void test_carveout_retry_after_a_failed_attempt(int device) {
   CHECK(carveout_of_probe_kernel() == 25, "the attribute is applied only once per device");
 }
 
+// One block of this kernel asks for more dynamic shared memory than a kernel gets by default
+// (48 KiB) and less than every supported architecture offers (64 KiB on Turing).
+constexpr int kLargeSmemBytes = 56 * 1024;
+
+__global__ void large_smem_kernel(int* out) {
+  extern __shared__ int smem[];
+  const int last = kLargeSmemBytes / static_cast<int>(sizeof(int)) - 1;
+  smem[last] = 7;
+  *out = smem[last];
+}
+
+// Without the raised limit the launch is refused; with it the kernel runs. A helper that set another
+// attribute than the dynamic shared memory limit would leave the second launch refused as well.
+void test_dynamic_smem_limit_is_raised(int device) {
+  int* d_out = nullptr;
+  CHECK(cudaMalloc(&d_out, sizeof(int)) == cudaSuccess, "cudaMalloc");
+  CHECK(cudaMemset(d_out, 0, sizeof(int)) == cudaSuccess, "cudaMemset");
+  large_smem_kernel<<<1, 1, kLargeSmemBytes>>>(d_out);
+  CHECK(cudaGetLastError() != cudaSuccess,
+        "a launch above the default dynamic shared memory limit must be refused");
+  onecat::sm70::FuncAttrOnce once;
+  CHECK(once.ensure_dynamic_smem(reinterpret_cast<const void*>(large_smem_kernel), device,
+                                 kLargeSmemBytes,
+                                 "test_launch_validation(dynamic smem)") == ONECAT_OK,
+        "raising the dynamic shared memory limit");
+  large_smem_kernel<<<1, 1, kLargeSmemBytes>>>(d_out);
+  CHECK(cudaGetLastError() == cudaSuccess, "the launch after the limit was raised");
+  CHECK(cudaDeviceSynchronize() == cudaSuccess, "large_smem_kernel");
+  int value = 0;
+  CHECK(cudaMemcpy(&value, d_out, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess,
+        "cudaMemcpy");
+  CHECK(value == 7, "large_smem_kernel wrote its result");
+  cudaFree(d_out);
+}
+
 // Every visible device is asked for itself; the expected value is the runtime's own attribute of
 // that device. A query that always asks device 0, or returns a fixed count, passes only on rigs
 // whose cards all have the same SM count, so the values are printed for the log.
@@ -329,6 +364,7 @@ int main() {
   }
   test_carveout_failure_leaves_no_cuda_error(device);
   test_carveout_retry_after_a_failed_attempt(device);
+  test_dynamic_smem_limit_is_raised(device);
   test_sm_count_matches_each_device(device_count);
   {
     int attr = 0;

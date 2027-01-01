@@ -180,6 +180,8 @@ onecat_add_test_if_exists(test_moe_nvfp4_s6_scales "tests/test_moe_nvfp4_s6_scal
 onecat_add_test_if_exists(test_moe_nvfp4_s6_prepack "tests/test_moe_nvfp4_s6_prepack")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_kda_recurrent "tests/test_kda_recurrent")
+onecat_add_test_if_exists(test_kda_spec "tests/test_kda_spec")
+onecat_add_test_if_exists(test_kda_chunk "tests/test_kda_chunk")
 onecat_add_test_if_exists(test_prefill_d128 "tests/test_prefill_d128")
 onecat_add_test_if_exists(test_prefill_d256_v37 "tests/test_prefill_d256_v37")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")

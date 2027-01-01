@@ -51,12 +51,32 @@ __device__ __forceinline__ float sconv_dot4_ordered(
 // spill, safe even when input == output in-place!).
 // ============================================================================
 
+struct SconvReplayArgs {
+  __half* inputs;       // [max_slots] slots of `slot_elems`: capacity x channels FP16 inputs of the last verify
+  const int32_t* lens;  // [num_seqs] of them to shift into the state first
+  int32_t capacity;
+  int64_t slot_elems;
+};
+
+// Halves of one recording slot, rounded to 256 bytes so every slot starts aligned.
+inline int64_t sconv_replay_slot_elems(int32_t channels, int32_t capacity) {
+  const size_t bytes = static_cast<size_t>(capacity) * static_cast<size_t>(channels) * sizeof(__half);
+  return static_cast<int64_t>(onecat::sm70::align_up_size(bytes, 256) / sizeof(__half));
+}
+
+// kVerify: the inputs of the previous verify (`replay.lens[seq]` accepted ones) are shifted into
+// the window and that window is the new conv_state; the step's own tokens then convolve without
+// writing conv_state and are recorded for the next step. Shifting copies FP16 values, so the
+// state equals the one of a run that saw only the accepted tokens bit for bit. A replay length
+// outside 0..capacity or a sequence with more than `capacity` tokens breaks the contract of
+// `OnecatSconvStepDesc`: the kernel traps instead of dropping tokens.
+template <bool kVerify>
 __global__ __launch_bounds__(256, 4) void sconv_k4_seq_kernel(
     const __half* __restrict__ input, const __half* __restrict__ weight,
     const __half* __restrict__ bias, __half* __restrict__ conv_state,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
-    int32_t channels, bool apply_silu) {
+    int32_t channels, bool apply_silu, SconvReplayArgs replay) {
   const int32_t c = static_cast<int32_t>(blockIdx.y) * 256 + threadIdx.x;
   const int32_t seq = static_cast<int32_t>(blockIdx.x);
   if (c >= channels) {
@@ -66,7 +86,17 @@ __global__ __launch_bounds__(256, 4) void sconv_k4_seq_kernel(
   const int32_t slot = __ldg(state_slots + seq);
   const int32_t bos = __ldg(query_start_loc + seq);
   const int32_t eos = __ldg(query_start_loc + seq + 1);
-  if (slot < 0 || eos <= bos) {
+  if (slot < 0) {
+    return;
+  }
+  int32_t replay_len = 0;
+  if (kVerify) {
+    replay_len = __ldg(replay.lens + seq);
+    if (replay_len < 0 || replay_len > replay.capacity || eos - bos > replay.capacity) {
+      __trap();
+    }
+  }
+  if (eos <= bos && replay_len == 0) {
     return;
   }
 
@@ -83,6 +113,20 @@ __global__ __launch_bounds__(256, 4) void sconv_k4_seq_kernel(
   __half h1 = st_ptr[1];
   __half h2 = st_ptr[2];
 
+  __half* recorded = nullptr;
+  if (kVerify) {
+    recorded = replay.inputs + slot * replay.slot_elems + c;
+    for (int32_t t = 0; t < replay_len; ++t) {
+      h0 = h1;
+      h1 = h2;
+      h2 = recorded[static_cast<int64_t>(t) * channels];
+    }
+    if (replay_len > 0) {
+      st_ptr[0] = h0;
+      st_ptr[1] = h1;
+      st_ptr[2] = h2;
+    }
+  }
   for (int32_t tok = bos; tok < eos; ++tok) {
     const int64_t off = static_cast<int64_t>(tok) * channels + c;
     const __half x_h = __ldg(input + off);
@@ -93,11 +137,16 @@ __global__ __launch_bounds__(256, 4) void sconv_k4_seq_kernel(
     h0 = h1;
     h1 = h2;
     h2 = x_h;
+    if (kVerify) {
+      recorded[static_cast<int64_t>(tok - bos) * channels] = x_h;
+    }
   }
 
-  st_ptr[0] = h0;
-  st_ptr[1] = h1;
-  st_ptr[2] = h2;
+  if (!kVerify) {
+    st_ptr[0] = h0;
+    st_ptr[1] = h1;
+    st_ptr[2] = h2;
+  }
 }
 
 // ============================================================================
@@ -330,6 +379,13 @@ __global__ __launch_bounds__(256, 4) void attn_res_blend_scalar_fp16_kernel(
 
 extern "C" {
 
+size_t onecat_sconv_replay_slot_bytes(int32_t channels, int32_t capacity) {
+  if (channels <= 0 || capacity <= 0) {
+    return 0;
+  }
+  return static_cast<size_t>(sconv_replay_slot_elems(channels, capacity)) * 2;
+}
+
 OnecatStatus onecat_sconv_forward(OnecatSession sess,
                                   const OnecatSconvStepDesc* desc,
                                   OnecatStream stream) {
@@ -342,12 +398,28 @@ OnecatStatus onecat_sconv_forward(OnecatSession sess,
     onecat::detail::set_last_error("onecat_sconv_forward: invalid dimensions");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->num_seqs == 0 || desc->num_tokens == 0) {
+  const bool verify = desc->replay_inputs != nullptr;
+  if (verify && (desc->kernel_size != 4 || desc->replay_lens == nullptr ||
+                 desc->replay_capacity <= 0)) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_forward: a verify step needs kernel_size 4, replay_lens and a positive "
+        "replay_capacity");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (verify && ((reinterpret_cast<uintptr_t>(desc->replay_inputs) & (sizeof(__half) - 1)) != 0u ||
+                 (reinterpret_cast<uintptr_t>(desc->replay_lens) & (sizeof(int32_t) - 1)) != 0u)) {
+    onecat::detail::set_last_error(
+        "onecat_sconv_forward: replay_inputs must be 2-byte and replay_lens 4-byte aligned");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // A verify step without tokens still replays (the flush before a non-verify step).
+  if (desc->num_seqs == 0 || (desc->num_tokens == 0 && !verify)) {
     return ONECAT_OK;
   }
-  if (desc->input == nullptr || desc->weight == nullptr ||
-      desc->state_slots == nullptr || desc->query_start_loc == nullptr ||
-      desc->output == nullptr ||
+  const bool has_tokens = desc->num_tokens > 0;
+  if ((has_tokens && (desc->input == nullptr || desc->output == nullptr)) ||
+      desc->weight == nullptr || desc->state_slots == nullptr ||
+      desc->query_start_loc == nullptr ||
       (desc->kernel_size > 1 && desc->conv_state == nullptr)) {
     onecat::detail::set_last_error(
         "onecat_sconv_forward: null required buffer");
@@ -372,8 +444,25 @@ OnecatStatus onecat_sconv_forward(OnecatSession sess,
   const unsigned int c_blocks =
       static_cast<unsigned int>((desc->channels + 255) / 256);
 
-  if (desc->kernel_size == 4 &&
-      ((reinterpret_cast<uintptr_t>(w_ptr) & 7u) == 0u)) {
+  const bool aligned_k4 =
+      desc->kernel_size == 4 && ((reinterpret_cast<uintptr_t>(w_ptr) & 7u) == 0u);
+  if (verify) {
+    if (!aligned_k4) {
+      onecat::detail::set_last_error(
+          "onecat_sconv_forward: a verify step needs 8-byte aligned weights");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    const dim3 grid_seq(static_cast<unsigned int>(desc->num_seqs), c_blocks);
+    sconv_k4_seq_kernel<true><<<grid_seq, 256, 0, cu_stream>>>(
+        in_ptr, w_ptr, b_ptr, st_ptr, desc->state_slots, desc->query_start_loc,
+        out_ptr, desc->channels, desc->apply_silu,
+        SconvReplayArgs{static_cast<__half*>(desc->replay_inputs), desc->replay_lens,
+                        desc->replay_capacity,
+                        sconv_replay_slot_elems(desc->channels, desc->replay_capacity)});
+    return onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_sconv_forward(k4_verify)");
+  }
+  if (aligned_k4) {
     // Use parallel-T prefill path when out-of-place and average tokens/seq > 8.
     const bool use_parallel_prefill = (desc->input != desc->output) &&
                                       (desc->num_tokens > desc->num_seqs * 8);
@@ -398,9 +487,9 @@ OnecatStatus onecat_sconv_forward(OnecatSession sess,
     }
 
     const dim3 grid_seq(static_cast<unsigned int>(desc->num_seqs), c_blocks);
-    sconv_k4_seq_kernel<<<grid_seq, 256, 0, cu_stream>>>(
+    sconv_k4_seq_kernel<false><<<grid_seq, 256, 0, cu_stream>>>(
         in_ptr, w_ptr, b_ptr, st_ptr, desc->state_slots, desc->query_start_loc,
-        out_ptr, desc->channels, desc->apply_silu);
+        out_ptr, desc->channels, desc->apply_silu, SconvReplayArgs{});
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_sconv_forward(k4_seq)");
   }

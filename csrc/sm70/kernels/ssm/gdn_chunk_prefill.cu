@@ -3,6 +3,8 @@
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: Chunked WY-Representation SM70 Prefill.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
+#include "kernels/ssm/chunk_wy_common.cuh"
+#include "kernels/ssm/chunk_wy_volta.cuh"
 #include "kernels/ssm/gdn_common.cuh"
 
 #include <algorithm>
@@ -10,6 +12,8 @@
 #include <mutex>
 
 namespace {
+
+using namespace onecat::chunk_wy;
 
 // ============================================================================
 // Chunked WY-Representation Volta SM70 TensorCore GDN Prefill (C=64, K=V=128)
@@ -21,67 +25,6 @@ namespace {
 //   S_end = exp(g_end) S_0 + (diag(exp(g_end - g_cum)) K)^T V_new
 // Reduces 2048 sequential steps to 32 chunk steps across 48+ CTAs with HMMA884.
 // ============================================================================
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-__device__ __forceinline__ void gdn_mma_m8n8k4_rc(
-    float& c0, float& c1, float& c2, float& c3, float& c4, float& c5, float& c6,
-    float& c7, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3), "+f"(c4), "+f"(c5), "+f"(c6),
-        "+f"(c7)
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void gdn_mma_m8n8k4_rr(
-    float& c0, float& c1, float& c2, float& c3, float& c4, float& c5, float& c6,
-    float& c7, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3), "+f"(c4), "+f"(c5), "+f"(c6),
-        "+f"(c7)
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void gdn_mma_m8n8k4_cr(
-    float& c0, float& c1, float& c2, float& c3, float& c4, float& c5, float& c6,
-    float& c7, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3), "+f"(c4), "+f"(c5), "+f"(c6),
-        "+f"(c7)
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
-#else
-__device__ __forceinline__ void gdn_mma_m8n8k4_rc(float&, float&, float&,
-                                                  float&, float&, float&,
-                                                  float&, float&, uint32_t,
-                                                  uint32_t, uint32_t,
-                                                  uint32_t) {}
-__device__ __forceinline__ void gdn_mma_m8n8k4_rr(float&, float&, float&,
-                                                  float&, float&, float&,
-                                                  float&, float&, uint32_t,
-                                                  uint32_t, uint32_t,
-                                                  uint32_t) {}
-__device__ __forceinline__ void gdn_mma_m8n8k4_cr(float&, float&, float&,
-                                                  float&, float&, float&,
-                                                  float&, float&, uint32_t,
-                                                  uint32_t, uint32_t,
-                                                  uint32_t) {}
-#endif
-
-__device__ __forceinline__ float quad_reduce_max_abs(float val) {
-  val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, 1));
-  val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, 2));
-  val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, 16));
-  return val;
-}
 
 __device__ __forceinline__ int32_t
 gdn_find_seq_for_token(int32_t tok, const int32_t* __restrict__ query_start_loc,
@@ -101,69 +44,6 @@ gdn_find_seq_for_token(int32_t tok, const int32_t* __restrict__ query_start_loc,
   }
   return lo;
 }
-
-// Explicit 8-register MMA accumulator (ZERO arrays -> guaranteed lmem == 0).
-struct GdnMma8x32 {
-  float v0, v1, v2, v3, v4, v5, v6, v7;
-
-  __device__ __forceinline__ void zero() {
-    v0 = 0.0f;
-    v1 = 0.0f;
-    v2 = 0.0f;
-    v3 = 0.0f;
-    v4 = 0.0f;
-    v5 = 0.0f;
-    v6 = 0.0f;
-    v7 = 0.0f;
-  }
-
-  __device__ __forceinline__ void scale(float s) {
-    v0 *= s;
-    v1 *= s;
-    v2 *= s;
-    v3 *= s;
-    v4 *= s;
-    v5 *= s;
-    v6 *= s;
-    v7 *= s;
-  }
-
-  __device__ __forceinline__ float max_abs() const {
-    const float a01 = fmaxf(fabsf(v0), fabsf(v1));
-    const float a23 = fmaxf(fabsf(v2), fabsf(v3));
-    const float a45 = fmaxf(fabsf(v4), fabsf(v5));
-    const float a67 = fmaxf(fabsf(v6), fabsf(v7));
-    return fmaxf(fmaxf(a01, a23), fmaxf(a45, a67));
-  }
-
-  __device__ __forceinline__ void mma_rc(uint32_t a0, uint32_t a1, uint32_t b0,
-                                         uint32_t b1) {
-    gdn_mma_m8n8k4_rc(v0, v1, v2, v3, v4, v5, v6, v7, a0, a1, b0, b1);
-  }
-
-  __device__ __forceinline__ void mma_rr(uint32_t a0, uint32_t a1, uint32_t b0,
-                                         uint32_t b1) {
-    gdn_mma_m8n8k4_rr(v0, v1, v2, v3, v4, v5, v6, v7, a0, a1, b0, b1);
-  }
-
-  __device__ __forceinline__ void mma_cr(uint32_t a0, uint32_t a1, uint32_t b0,
-                                         uint32_t b1) {
-    gdn_mma_m8n8k4_cr(v0, v1, v2, v3, v4, v5, v6, v7, a0, a1, b0, b1);
-  }
-
-  __device__ __forceinline__ void store_scaled_half_smem(
-      __half* __restrict__ dst, int32_t stride, int32_t k0, int32_t r_e,
-      int32_t r_o, int32_t c0, float inv_sc) const {
-    *reinterpret_cast<half2*>(dst + (k0 + r_e) * stride + c0 + 0) =
-        __floats2half2_rn(v0 * inv_sc, v1 * inv_sc);
-    *reinterpret_cast<half2*>(dst + (k0 + r_e) * stride + c0 + 4) =
-        __floats2half2_rn(v4 * inv_sc, v5 * inv_sc);
-    *reinterpret_cast<half2*>(dst + (k0 + r_o) * stride + c0 + 0) =
-        __floats2half2_rn(v2 * inv_sc, v3 * inv_sc);
-    *reinterpret_cast<half2*>(dst + (k0 + r_o) * stride + c0 + 4) =
-        __floats2half2_rn(v6 * inv_sc, v7 * inv_sc);
-  }
-};
 
 static __device__ __forceinline__ float gdn_fast_exp2(float x) {
   float out;
@@ -560,131 +440,12 @@ __global__ __launch_bounds__(256, 2) void gdn_chunk_prep_ap_sm70_kernel(
       }
     }
 
-    // 4a-1: All 8 warps invert eight 8x8 diagonal blocks in parallel.
-    {
-      const int32_t base = warp * 8;
-#pragma unroll
-      for (int32_t i = 1; i < 8; ++i) {
-        const int32_t r = base + i;
-        const float a_rc = (lane < i) ? sm.inv.s_A[r][base + lane] : 0.0f;
-        float sum = 0.0f;
-#pragma unroll
-        for (int32_t m = 1; m < i; ++m) {
-          const float nl = __shfl_sync(0xFFFFFFFFu, a_rc, m);
-          if (lane < m) {
-            sum = __fmaf_rn(nl, sm.inv.s_A[base + m][base + lane], sum);
-          }
-        }
-        if (lane < i) sm.inv.s_A[r][base + lane] = a_rc + sum;
-        __syncwarp(0xFFFFFFFFu);
-      }
-    }
-    __syncthreads();  // Also completes scratch.s_p flush before s_tmp reuse.
-
-    // 4a-2: Merge 8x8 -> four 16x16 blocks via s_tmp (triangular bounds).
-    {
-      const int32_t blk = tid >> 6;
-      const int32_t lr = (tid >> 3) & 7;
-      const int32_t lc = tid & 7;
-      const int32_t b0 = blk * 16;
-      float t = sm.inv.s_A[b0 + 8 + lr][b0 + lc];
-      for (int32_t m = lc + 1; m < 8; ++m) {
-        t = __fmaf_rn(sm.inv.s_A[b0 + 8 + lr][b0 + m],
-                      sm.inv.s_A[b0 + m][b0 + lc], t);
-      }
-      sm.inv.scratch.s_tmp[blk * 8 + lr][lc] = t;
-      __syncthreads();
-      float a = t;
-      for (int32_t m = 0; m < lr; ++m) {
-        a = __fmaf_rn(sm.inv.s_A[b0 + 8 + lr][b0 + 8 + m],
-                      sm.inv.scratch.s_tmp[blk * 8 + m][lc], a);
-      }
-      sm.inv.s_A[b0 + 8 + lr][b0 + lc] = a;
-      __syncthreads();
-    }
-
-    // 4b: Merge 16x16 -> two 32x32 blocks via s_tmp (triangular bounds).
-    {
-      const int32_t lr = tid >> 4;
-      const int32_t lc = tid & 15;
-      float t10 = sm.inv.s_A[16 + lr][lc];
-      float t32 = sm.inv.s_A[48 + lr][32 + lc];
-      for (int32_t m = lc + 1; m < 16; ++m) {
-        t10 = __fmaf_rn(sm.inv.s_A[16 + lr][m], sm.inv.s_A[m][lc], t10);
-        t32 = __fmaf_rn(sm.inv.s_A[48 + lr][32 + m],
-                        sm.inv.s_A[32 + m][32 + lc], t32);
-      }
-      sm.inv.scratch.s_tmp[lr][lc] = t10;
-      sm.inv.scratch.s_tmp[16 + lr][lc] = t32;
-      __syncthreads();
-      float a10 = t10;
-      float a32 = t32;
-      for (int32_t m = 0; m < lr; ++m) {
-        a10 = __fmaf_rn(sm.inv.s_A[16 + lr][16 + m],
-                        sm.inv.scratch.s_tmp[m][lc], a10);
-        a32 = __fmaf_rn(sm.inv.s_A[48 + lr][48 + m],
-                        sm.inv.scratch.s_tmp[16 + m][lc], a32);
-      }
-      sm.inv.s_A[16 + lr][lc] = a10;
-      sm.inv.s_A[48 + lr][32 + lc] = a32;
-      __syncthreads();
-    }
-
-    // 4c: Merge 32x32 -> 64x64 via s_tmp (triangular bounds).
-    {
-      const int32_t lr = tid >> 3;
-      const int32_t c_base = (tid & 7) * 4;
-      float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-      for (int32_t m = c_base; m < 32; ++m) {
-        const float lhs = sm.inv.s_A[32 + lr][m];
-        t0 = __fmaf_rn(lhs, sm.inv.s_A[m][c_base + 0], t0);
-        t1 = __fmaf_rn(lhs, sm.inv.s_A[m][c_base + 1], t1);
-        t2 = __fmaf_rn(lhs, sm.inv.s_A[m][c_base + 2], t2);
-        t3 = __fmaf_rn(lhs, sm.inv.s_A[m][c_base + 3], t3);
-      }
-      sm.inv.scratch.s_tmp[lr][c_base + 0] = t0;
-      sm.inv.scratch.s_tmp[lr][c_base + 1] = t1;
-      sm.inv.scratch.s_tmp[lr][c_base + 2] = t2;
-      sm.inv.scratch.s_tmp[lr][c_base + 3] = t3;
-      __syncthreads();
-      float m0 = t0, m1 = t1, m2 = t2, m3 = t3;
-      for (int32_t m = 0; m < lr; ++m) {
-        const float lhs = sm.inv.s_A[32 + lr][32 + m];
-        m0 = __fmaf_rn(lhs, sm.inv.scratch.s_tmp[m][c_base + 0], m0);
-        m1 = __fmaf_rn(lhs, sm.inv.scratch.s_tmp[m][c_base + 1], m1);
-        m2 = __fmaf_rn(lhs, sm.inv.scratch.s_tmp[m][c_base + 2], m2);
-        m3 = __fmaf_rn(lhs, sm.inv.scratch.s_tmp[m][c_base + 3], m3);
-      }
-      sm.inv.s_A[32 + lr][c_base + 0] = m0;
-      sm.inv.s_A[32 + lr][c_base + 1] = m1;
-      sm.inv.s_A[32 + lr][c_base + 2] = m2;
-      sm.inv.s_A[32 + lr][c_base + 3] = m3;
-      __syncthreads();
-    }
+    // 4. 64x64 triangular inverse of the damped A (ends with a barrier; the first one inside also
+    // completes the scratch.s_p flush before s_tmp reuses it).
+    invert_unit_lower_64(sm.inv.s_A, sm.inv.scratch.s_tmp, tid);
 
     // 5. Scale damped inverse A -> A_bar = A[r, c] * beta[c] & write uint4.
-#pragma unroll
-    for (int32_t i = 0; i < 2; ++i) {
-      const int32_t idx = tid + i * 256;
-      const int32_t r = idx >> 3;
-      const int32_t c0 = (idx & 7) * 8;
-      if (r < chunk_len) {
-        auto eval_ab = [&](int32_t c) -> float {
-          const float v =
-              (r >= c && c < chunk_len) ? (sm.inv.s_A[r][c] * sm.s_b[c]) : 0.0f;
-          return fminf(fmaxf(v, -65504.0f), 65504.0f);
-        };
-        const half2 h01 = __floats2half2_rn(eval_ab(c0 + 0), eval_ab(c0 + 1));
-        const half2 h23 = __floats2half2_rn(eval_ab(c0 + 2), eval_ab(c0 + 3));
-        const half2 h45 = __floats2half2_rn(eval_ab(c0 + 4), eval_ab(c0 + 5));
-        const half2 h67 = __floats2half2_rn(eval_ab(c0 + 6), eval_ab(c0 + 7));
-        *reinterpret_cast<uint4*>(a_bar_out + (vh_tok_base + r) * 64 + c0) =
-            make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
-                       *reinterpret_cast<const uint32_t*>(&h23),
-                       *reinterpret_cast<const uint32_t*>(&h45),
-                       *reinterpret_cast<const uint32_t*>(&h67));
-      }
-    }
+    store_a_bar(sm.inv.s_A, sm.s_b, a_bar_out, vh_tok_base, chunk_len, tid);
     if (vi + 1 < gqa) __syncthreads();
   }
 }
@@ -910,18 +671,7 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm70_kernel(
   const int32_t sr2 = sr0 + 2;
 
   auto clamp_f2h2 = [](float a, float b) -> half2 {
-    return __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f),
-                             fminf(fmaxf(b, -65504.0f), 65504.0f));
-  };
-  auto slice_q_scale = [&](int32_t sl, float& sc, float& inv_sc, bool& has_h) {
-    const float qm = fmaxf(
-        fmaxf(fmaxf(sm.warp_max[sl][0][quad], sm.warp_max[sl][1][quad]),
-              fmaxf(sm.warp_max[sl][2][quad], sm.warp_max[sl][3][quad])),
-        fmaxf(fmaxf(sm.warp_max[sl][4][quad], sm.warp_max[sl][5][quad]),
-              fmaxf(sm.warp_max[sl][6][quad], sm.warp_max[sl][7][quad])));
-    sc = (qm > 1e-30f) ? (qm * (1.0f / 64.0f)) : 0.0f;
-    inv_sc = (qm > 1e-30f) ? (64.0f / qm) : 0.0f;
-    has_h = (__any_sync(0xFFFFFFFFu, qm > 1e-30f) != 0);
+    return __floats2half2_rn(clamp_fp16(a), clamp_fp16(b));
   };
 
   for (int32_t i_s = 0; i_s < num_iters; ++i_s) {
@@ -933,11 +683,13 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm70_kernel(
     // across ScheduleModes 0..4 because all slices tile V in multiples of 8).
     float s_scale0 = 0.0f, inv_s_scale0 = 0.0f;
     bool cta_has_h0 = false;
-    slice_q_scale(0, s_scale0, inv_s_scale0, cta_has_h0);
+    slice_q_scale(sm.warp_max[0], quad, s_scale0, inv_s_scale0, cta_has_h0);
     float s_scale1 = 0.0f, inv_s_scale1 = 0.0f;
     bool cta_has_h1 = false;
     if constexpr (kDual) {
-      if (has_b) slice_q_scale(1, s_scale1, inv_s_scale1, cta_has_h1);
+      if (has_b) {
+        slice_q_scale(sm.warp_max[1], quad, s_scale1, inv_s_scale1, cta_has_h1);
+      }
     }
 
     // 1. Stage prefetched K, Q, A_bar, V, g + scaled H_old in ONE barrier!
