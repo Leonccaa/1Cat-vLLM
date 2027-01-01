@@ -436,7 +436,7 @@ impl Qwen4ExecView<'_> {
                         rms_eps: sh.rms_eps,
                         compute_q: use_sparse,
                         write_ring: true,
-                        ..sh.pre_index_base()
+                        ..self.pre_index_step_base(ptrs.rope_positions)
                     },
                     stream,
                 )?;

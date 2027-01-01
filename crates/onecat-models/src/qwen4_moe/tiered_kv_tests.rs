@@ -33,7 +33,7 @@ fn the_smaller_draft_kv_enlarges_a_pool_that_the_gpus_bound() {
             16,
             compact_kv_page_bytes(16, 1, 256, KvCodecKind::Fp16),
             2,
-            4 * 128 * 2,
+            onecat_ops::ONECAT_QSA_RING_SLOT_BYTES,
             1,
             page / 2,
             None,

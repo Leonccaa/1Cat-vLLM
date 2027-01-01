@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Qwen4-MoE L2 CPU HiCache recurrent & KV-indexer layouts.
 
+use onecat_ops::ONECAT_QSA_RING_SLOT_BYTES;
+
 use super::*;
 
 fn assert_contiguous_segments(segments: &[(usize, usize)], expected_total: usize) {
@@ -37,16 +39,22 @@ fn qwen4_recurrent_layout_gdn_only_matches_gdn_pool_bytes() {
 #[test]
 fn qwen4_recurrent_layout_gdn_plus_qsa_has_zero_overlap() {
     let gdn_bytes = 30 * (2048 * 3 * 2 + 8 * 128 * 128 * 4);
-    let qsa_ring_slot_bytes = 4 * 128 * 2;
-    let layout =
-        Qwen4RecurrentHostLayout::new(gdn_bytes, true, 10, qsa_ring_slot_bytes, false, 147_456);
+    let rings = 10 * ONECAT_QSA_RING_SLOT_BYTES;
+    let layout = Qwen4RecurrentHostLayout::new(
+        gdn_bytes,
+        true,
+        10,
+        ONECAT_QSA_RING_SLOT_BYTES,
+        false,
+        147_456,
+    );
     assert_eq!(layout.qsa_num_layers, 10);
     assert_eq!(layout.qsa_rings_offset, gdn_bytes);
-    assert_eq!(layout.qsa_rings_bytes, 10 * 1024);
-    assert_eq!(layout.ple_conv_offset, gdn_bytes + 10 * 1024);
+    assert_eq!(layout.qsa_rings_bytes, rings);
+    assert_eq!(layout.ple_conv_offset, gdn_bytes + rings);
     assert_eq!(layout.ple_conv_bytes, 0);
     assert_eq!(layout.ple_ngram_bytes, 0);
-    assert_eq!(layout.total_bytes, gdn_bytes + 10 * 1024);
+    assert_eq!(layout.total_bytes, gdn_bytes + rings);
     assert_contiguous_segments(
         &[
             (0, layout.gdn_bytes),
@@ -61,23 +69,23 @@ fn qwen4_recurrent_layout_gdn_plus_qsa_has_zero_overlap() {
 #[test]
 fn qwen4_recurrent_layout_gdn_plus_qsa_plus_ple_full_packing() {
     let gdn_bytes = 30 * (2048 * 3 * 2 + 8 * 128 * 128 * 4);
-    let qsa_ring_slot_bytes = 4 * 128 * 2;
+    let rings = 10 * ONECAT_QSA_RING_SLOT_BYTES;
     let ple_conv_slot_bytes = 8192 * 9 * 2;
     let layout = Qwen4RecurrentHostLayout::new(
         gdn_bytes,
         true,
         10,
-        qsa_ring_slot_bytes,
+        ONECAT_QSA_RING_SLOT_BYTES,
         true,
         ple_conv_slot_bytes,
     );
     assert_eq!(layout.qsa_rings_offset, gdn_bytes);
-    assert_eq!(layout.qsa_rings_bytes, 10_240);
-    assert_eq!(layout.ple_conv_offset, gdn_bytes + 10_240);
+    assert_eq!(layout.qsa_rings_bytes, rings);
+    assert_eq!(layout.ple_conv_offset, gdn_bytes + rings);
     assert_eq!(layout.ple_conv_bytes, 147_456);
-    assert_eq!(layout.ple_ngram_offset, gdn_bytes + 10_240 + 147_456);
+    assert_eq!(layout.ple_ngram_offset, gdn_bytes + rings + 147_456);
     assert_eq!(layout.ple_ngram_bytes, 16);
-    assert_eq!(layout.total_bytes, gdn_bytes + 10_240 + 147_456 + 16);
+    assert_eq!(layout.total_bytes, gdn_bytes + rings + 147_456 + 16);
     assert_contiguous_segments(
         &[
             (0, layout.gdn_bytes),

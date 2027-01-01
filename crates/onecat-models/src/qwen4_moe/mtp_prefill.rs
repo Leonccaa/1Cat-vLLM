@@ -167,7 +167,7 @@ impl Qwen4ExecView<'_> {
             stream,
         )?;
 
-        ops_attn::qk_norm_rope_kv_write(
+        self.qk_norm_kv_write_step(
             &OnecatQkNormRopeKvDesc {
                 k: sc.d_k.as_mut_ptr(),
                 v: sc.d_v.as_ptr(),
@@ -230,7 +230,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     compute_q: false,
                     write_ring: true,
-                    ..sh.pre_index_base()
+                    ..self.pre_index_step_base(rope_positions_ptr)
                 },
                 stream,
             )?;
@@ -298,7 +298,7 @@ impl Qwen4ExecView<'_> {
             )?;
         }
 
-        ops_attn::qk_norm_rope_kv_write(
+        self.qk_norm_kv_write_step(
             &OnecatQkNormRopeKvDesc {
                 q: sc.d_qkv.as_mut_ptr(),
                 q_norm_w: attn.q_norm_w.as_ptr(),
@@ -364,7 +364,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     compute_q: true,
                     write_ring: false,
-                    ..sh.pre_index_base()
+                    ..self.pre_index_step_base(fin_rope_pos_ptr)
                 },
                 stream,
             )?;
@@ -647,6 +647,7 @@ impl Qwen4MoeRank {
                 self.d_rope_positions
                     .copy_from_host_slice(&fin_rope_pos, stream)?;
             }
+            self.compact_mrope_positions(input, finished.iter().map(|f| f.src_tok), stream)?;
 
             let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
             {
@@ -785,3 +786,7 @@ impl Qwen4MoeRank {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mtp_prefill_card_tests.rs"]
+mod card_tests;

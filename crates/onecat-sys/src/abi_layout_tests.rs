@@ -1108,6 +1108,26 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatQsaPreIndexDesc, idx_shard_count),
     ),
     (
+        "OnecatQsaPreIndexDesc",
+        Some("rope_positions"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, rope_positions),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("mrope_positions"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, mrope_positions),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("mrope_section"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, mrope_section),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("interleaved_mrope"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, interleaved_mrope),
+    ),
+    (
         "OnecatQsaTopkPagesDesc",
         None,
         size_of::<ffi::OnecatQsaTopkPagesDesc>(),
@@ -1541,6 +1561,36 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatQsaFusedPrepDesc",
         Some("rope_positions"),
         offset_of!(ffi::OnecatQsaFusedPrepDesc, rope_positions),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("mrope_section"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, mrope_section),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("interleaved_mrope"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, interleaved_mrope),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        None,
+        size_of::<ffi::OnecatQsaRingSlot>(),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("rows"),
+        offset_of!(ffi::OnecatQsaRingSlot, rows),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("group_start"),
+        offset_of!(ffi::OnecatQsaRingSlot, group_start),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("pad"),
+        offset_of!(ffi::OnecatQsaRingSlot, pad),
     ),
     (
         "OnecatQsaShardSelectDesc",

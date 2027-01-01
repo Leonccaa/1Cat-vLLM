@@ -27,13 +27,16 @@ impl Qwen4Shared {
         (codec, rank as i32, count as i32)
     }
 
-    /// Struct-update base that tells the index writer which rows to store.
+    /// Struct-update base that tells the index writer which rows to store and
+    /// how the model splits its rotary frequencies over [T, H, W].
     pub(super) fn pre_index_base(&self) -> OnecatQsaPreIndexDesc {
         let (idx_codec, idx_shard_rank, idx_shard_count) = self.index_rows();
         OnecatQsaPreIndexDesc {
             idx_codec,
             idx_shard_rank,
             idx_shard_count,
+            mrope_section: self.mrope_section,
+            interleaved_mrope: self.mrope_interleaved,
             ..Default::default()
         }
     }
@@ -45,6 +48,8 @@ impl Qwen4Shared {
             idx_codec,
             idx_shard_rank,
             idx_shard_count,
+            mrope_section: self.mrope_section,
+            interleaved_mrope: self.mrope_interleaved,
             ..Default::default()
         }
     }
@@ -123,5 +128,19 @@ impl Qwen4ExecView<'_> {
             off += n;
         }
         Ok(())
+    }
+
+    /// `pre_index_base` with the rotary positions of this step's tokens: the
+    /// [T, H, W] ones of a prompt with a picture, else `rope_positions`.
+    pub(super) fn pre_index_step_base(&self, rope_positions: DevicePtr) -> OnecatQsaPreIndexDesc {
+        OnecatQsaPreIndexDesc {
+            rope_positions: rope_positions.as_typed_ptr::<i32>(),
+            mrope_positions: if self.has_active_mrope {
+                self.mrope_positions_ptr.as_typed_ptr::<i32>()
+            } else {
+                std::ptr::null()
+            },
+            ..self.shared.pre_index_base()
+        }
     }
 }

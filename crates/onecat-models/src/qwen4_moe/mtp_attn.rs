@@ -670,7 +670,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         } else {
-            ops_attn::qk_norm_rope_kv_write(
+            self.qk_norm_kv_write_step(
                 &OnecatQkNormRopeKvDesc {
                     q: sc.d_qkv.as_mut_ptr(),
                     k: sc.d_k.as_mut_ptr(),
@@ -738,7 +738,7 @@ impl Qwen4ExecView<'_> {
                         rms_eps: sh.rms_eps,
                         compute_q: use_sparse,
                         write_ring: true,
-                        ..sh.pre_index_base()
+                        ..self.pre_index_step_base(rope_positions_ptr)
                     },
                     stream,
                 )?;

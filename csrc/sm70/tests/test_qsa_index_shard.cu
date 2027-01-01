@@ -211,7 +211,7 @@ bool test_pre_index_codec(OnecatStream st, int num_tokens, bool write_ring) {
     std::swap(perm[i], perm[rng.below(i + 1)]);
   for (size_t i = 0; i < bt.size(); ++i) bt[i] = perm[i];
   std::vector<int32_t> slots = {1, 3};
-  const size_t ring_elems = 4ull * 4 * kDim;
+  const size_t ring_elems = 4ull * ONECAT_QSA_RING_SLOT_BYTES / 2;
   std::vector<__half> qk(static_cast<size_t>(num_tokens) * 5 * kDim);
   for (auto& v : qk) v = __float2half(rng.uni(-3.0f, 3.0f));
   // One all-zero K row exercises the s = 1 rule.

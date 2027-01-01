@@ -148,7 +148,7 @@ Inputs make_inputs() {
   randv(in.k, t * kKvHeads * kHeadDim, -2.0f, 2.0f);
   randv(in.v, t * kKvHeads * kHeadDim, -2.0f, 2.0f);
   randv(in.qk, t * (kIdxHeads + 1) * kDim, -3.0f, 3.0f);
-  randv(in.ring, 6ull * 4 * kDim, -2.0f, 2.0f);
+  randv(in.ring, 6ull * ONECAT_QSA_RING_SLOT_BYTES / 2, -2.0f, 2.0f);
   randv(in.qn, kHeadDim, 0.5f, 1.5f);
   randv(in.kn, kHeadDim, 0.5f, 1.5f);
   randv(in.iqn, kDim, 0.5f, 1.5f);
@@ -218,6 +218,8 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   d.max_pages = kMaxPages;
   d.rms_eps = 1e-6f;
   d.gemma_norm = false;
+  d.mrope_section[0] = d.mrope_section[1] = 11;
+  d.mrope_section[2] = 10;
   d.compute_q = true;
   d.idx_codec = codec;
   d.idx_shard_rank = rank;
@@ -320,9 +322,19 @@ bool test_fused_prep_index(OnecatStream st) {
   return true;
 }
 
+// The raw K rows of the ring, without each slot's group entry.
+std::vector<uint8_t> ring_rows(const Outputs& o) {
+  std::vector<uint8_t> rows;
+  for (size_t at = 0; at < o.ring.size(); at += ONECAT_QSA_RING_SLOT_BYTES)
+    rows.insert(rows.end(), o.ring.begin() + at,
+                o.ring.begin() + at + 4 * kDim * 2);
+  return rows;
+}
+
 // Behind a picture a token's place in the rotary tables is not its place in the
-// KV cache. Q and K must come out as if every position were the rotary one, all
-// the rest as if there were no rotary positions.
+// KV cache. Q, K and the index's Q must come out as if every position were the
+// rotary one, the KV cache slots and V as if there were no rotary positions.
+// The index's compressed keys are checked in test_qsa_index_rope.
 bool test_rope_positions(OnecatStream st) {
   std::printf("[RUN ] fused d256 prep with rotary positions of their own\n");
   const Inputs in = make_inputs();
@@ -343,12 +355,13 @@ bool test_rope_positions(OnecatStream st) {
              "the two sets of positions give the same results");
   CHECK_TRUE(got.q == want.q && got.k == want.k && got.k_cache == want.k_cache,
              "Q and K did not turn by the rotary positions");
-  CHECK_TRUE(got.idx == plain.idx && got.q_idx == plain.q_idx &&
-                 got.ring == plain.ring && got.v_cache == plain.v_cache,
-             "rotary positions reached the index, the ring or V");
+  CHECK_TRUE(got.q_idx == want.q_idx && got.idx != plain.idx,
+             "the index did not turn by the rotary positions");
+  CHECK_TRUE(got.v_cache == plain.v_cache && ring_rows(got) == ring_rows(plain),
+             "rotary positions reached the raw K ring or V");
   CHECK_TRUE(twice.q == plain.q && twice.k == plain.k &&
                  twice.k_cache == plain.k_cache && twice.idx == plain.idx &&
-                 twice.q_idx == plain.q_idx && twice.ring == plain.ring,
+                 twice.q_idx == plain.q_idx && ring_rows(twice) == ring_rows(plain),
              "equal rotary positions changed a result");
   std::printf("[PASS] fused d256 prep with rotary positions of their own\n");
   return true;

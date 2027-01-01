@@ -13,6 +13,19 @@
 extern "C" {
 #endif
 
+// One slot of the raw-K ring of the index (qsa_index_rotary.cuh).
+// Without rotary positions a step writes the ring rows but no group start: a
+// caller that keeps out_state_slots behind a picture passes its rotary ones.
+typedef struct OnecatQsaRingSlot {
+  uint16_t rows[4 * 128];  // the FP16 rows of the group being filled
+  int32_t group_start[4];  // rotary offset (T, H, W) and KV position of the
+                           // latest group start
+  uint8_t pad[16];         // whole 32-byte sectors keep every slot's rows
+                           // sector-aligned
+} OnecatQsaRingSlot;
+
+#define ONECAT_QSA_RING_SLOT_BYTES ((int32_t)sizeof(OnecatQsaRingSlot))
+
 // Each rank scores the compressed groups it stores (g % shard_count ==
 // shard_rank, written with the same idx_codec), takes per page the maximum
 // over its causal groups, and emits its top topk_num_pages pages except the

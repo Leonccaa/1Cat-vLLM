@@ -226,6 +226,10 @@ typedef struct OnecatQsaPreIndexDesc {
   int32_t idx_codec;
   int32_t idx_shard_rank;
   int32_t idx_shard_count;
+  const int32_t* rope_positions;  // behind a picture; NULL: `positions`
+  const int32_t* mrope_positions;  // [T, H, W] a token; wins over the above
+  int32_t mrope_section[3];  // [sec_t, sec_h, sec_w], sum == rotary_dim / 2
+  bool interleaved_mrope;
 } OnecatQsaPreIndexDesc;
 
 OnecatStatus onecat_attn_qsa_pre_index_fp16(
@@ -362,10 +366,10 @@ typedef struct OnecatQsaFusedPrepDesc {
   int32_t idx_codec;
   int32_t idx_shard_rank;
   int32_t idx_shard_count;
-  // Places of the tokens in the rotary tables, which differ from `positions`
-  // behind a picture. Only Q and K turn by them; KV slots, index pages and the
-  // index's own rotation keep `positions`. NULL: `positions`.
+  // Places behind a picture (Q, K, index), else `positions`; NULL: the same.
   const int32_t* rope_positions;
+  int32_t mrope_section[3];  // how the index splits an earlier group's [T,H,W]
+  bool interleaved_mrope;
 } OnecatQsaFusedPrepDesc;
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(

@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
@@ -746,5 +746,34 @@ impl ModelRunner for Qwen4MoeRank {
             max_chunk_tokens,
             stream,
         )?)))
+    }
+}
+
+impl Qwen4MoeRank {
+    /// Moves the [T, H, W] positions of the step's tokens `rows` to the rows `0..`,
+    /// where a pass over just those tokens reads them.
+    pub(super) fn compact_mrope_positions(
+        &mut self,
+        input: &StepInput,
+        rows: impl Iterator<Item = usize>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(mrope) = input.mrope_positions.as_deref() else {
+            return Ok(());
+        };
+        if !self.step_io.has_active_mrope {
+            return Ok(());
+        }
+        let picked = rows
+            .map(|row| mrope.get(row).copied())
+            .collect::<Option<Vec<_>>>()
+            .context("M-RoPE positions shorter than the step")?
+            .concat();
+        self.step_io
+            .d_mrope_positions
+            .as_ref()
+            .context("M-RoPE step without a position buffer")?
+            .copy_from_host_slice(&picked, stream)?;
+        Ok(())
     }
 }

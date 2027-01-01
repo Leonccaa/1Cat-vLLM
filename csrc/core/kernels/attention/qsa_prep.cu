@@ -5,99 +5,219 @@
 
 #include "kernels/attention/qsa_core.cuh"
 #include "qsa_index_codec.cuh"
+#include "qsa_index_rotary.cuh"
 #include "tq4_nc_common.cuh"
 
 namespace {
 
+using onecat::qsa_index::kRingSlotHalves;
+using onecat::qsa_index::RotaryRows;
+
 // ============================================================================
 // 2. Qwen4 QSA Pre-Indexer Helpers (idx_heads=4, idx_dim=128, rotary_dim=64,
-//    compress_ratio=4, GemmaRMSNorm + NeoX RoPE, ZERO SMEM / ZERO LMEM!)
+//    compress_ratio=4, GemmaRMSNorm + NeoX RoPE, ZERO LMEM!)
+//
+//    A step this short is made of memory latency, so each kernel issues the
+//    loads that do not depend on each other together, ahead of the arithmetic.
 // ============================================================================
 
+__device__ __forceinline__ uint2 load_row4(const __half* row, int32_t lane) {
+  return __ldg(reinterpret_cast<const uint2*>(row + lane * 4));
+}
+
+__device__ __forceinline__ void store_row4(__half* row, int32_t lane, uint2 v) {
+  *reinterpret_cast<uint2*>(row + lane * 4) = v;
+}
+
+// Cosines and sines of the four rotary frequencies of a lane.
+struct RotaryLane {
+  float4 c, s;
+};
+
+// NeoX RoPE on dims 0..63: lanes 0..7 hold dims 0..31, lanes 8..15 hold dims
+// 32..63. With `kRotaryRows` the axes of `at` may differ; text has one place
+// for all three and keeps the row it has.
+template <bool kRotaryRows>
+__device__ __forceinline__ RotaryLane load_rotary_lane(
+    const float* cos_sin_cache, int3 at, const RotaryRows& rope, int32_t lane) {
+  RotaryLane r{};
+  if (lane >= 16) return r;
+  const int32_t sub = (lane & 7) * 4;
+  const float* row = cos_sin_cache + static_cast<int64_t>(at.x) * 64 + sub;
+  r.c = __ldg(reinterpret_cast<const float4*>(row));
+  r.s = __ldg(reinterpret_cast<const float4*>(row + 32));
+  if constexpr (kRotaryRows) {
+    if (at.x != at.y || at.x != at.z) {
+      float* c = &r.c.x;
+      float* s = &r.s.x;
+#pragma unroll
+      for (int32_t j = 0; j < 4; ++j) {
+        const int32_t axis = onecat::qsa_index::mrope_axis(
+            sub + j, rope.section[0], rope.section[1], rope.section[2],
+            rope.interleaved);
+        if (axis != 0) {
+          const float* other =
+              cos_sin_cache +
+              static_cast<int64_t>(axis == 1 ? at.y : at.z) * 64 + sub + j;
+          c[j] = __ldg(other);
+          s[j] = __ldg(other + 32);
+        }
+      }
+    }
+  }
+  return r;
+}
+
 __device__ __forceinline__ void rmsnorm_neox_rope_d128_r64_warp(
-    float& v0, float& v1, float& v2, float& v3, const __half* norm_w,
-    const float* cos_sin_row, int32_t lane, float eps) {
+    float& v0, float& v1, float& v2, float& v3, uint2 norm_w,
+    const RotaryLane& r, int32_t lane, float eps) {
   float ss = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
   ss = warp_reduce_sum(ss);
   const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
-  const uint2 wraw = __ldg(reinterpret_cast<const uint2*>(norm_w) + lane);
-  const half2 w01 = *reinterpret_cast<const half2*>(&wraw.x);
-  const half2 w23 = *reinterpret_cast<const half2*>(&wraw.y);
+  const half2 w01 = *reinterpret_cast<const half2*>(&norm_w.x);
+  const half2 w23 = *reinterpret_cast<const half2*>(&norm_w.y);
   v0 = v0 * inv_rms * (1.0f + __low2float(w01));
   v1 = v1 * inv_rms * (1.0f + __high2float(w01));
   v2 = v2 * inv_rms * (1.0f + __low2float(w23));
   v3 = v3 * inv_rms * (1.0f + __high2float(w23));
 
-  // NeoX RoPE on dims 0..63: lanes 0..7 hold dims 0..31, lanes 8..15 hold
-  // dims 32..63. Partner is lane ^ 8 -> exact exchange in 4 warp shuffles, zero
-  // SMEM!
+  // Partner is lane ^ 8 -> exact exchange in 4 warp shuffles, zero SMEM!
   const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 8);
   const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 8);
   const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, 8);
   const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, 8);
 
-  if (lane < 16) {
-    const int32_t sub = (lane & 7) * 4;
-    const float4 c4 = __ldg(reinterpret_cast<const float4*>(cos_sin_row + sub));
-    const float4 s4 =
-        __ldg(reinterpret_cast<const float4*>(cos_sin_row + 32 + sub));
-    if (lane < 8) {
-      v0 = fmaf(v0, c4.x, -p0 * s4.x);
-      v1 = fmaf(v1, c4.y, -p1 * s4.y);
-      v2 = fmaf(v2, c4.z, -p2 * s4.z);
-      v3 = fmaf(v3, c4.w, -p3 * s4.w);
-    } else {
-      v0 = fmaf(v0, c4.x, p0 * s4.x);
-      v1 = fmaf(v1, c4.y, p1 * s4.y);
-      v2 = fmaf(v2, c4.z, p2 * s4.z);
-      v3 = fmaf(v3, c4.w, p3 * s4.w);
-    }
+  if (lane < 8) {
+    v0 = fmaf(v0, r.c.x, -p0 * r.s.x);
+    v1 = fmaf(v1, r.c.y, -p1 * r.s.y);
+    v2 = fmaf(v2, r.c.z, -p2 * r.s.z);
+    v3 = fmaf(v3, r.c.w, -p3 * r.s.w);
+  } else if (lane < 16) {
+    v0 = fmaf(v0, r.c.x, p0 * r.s.x);
+    v1 = fmaf(v1, r.c.y, p1 * r.s.y);
+    v2 = fmaf(v2, r.c.z, p2 * r.s.z);
+    v3 = fmaf(v3, r.c.w, p3 * r.s.w);
   }
 }
 
+// Index Q of head `row_head` % `idx_heads` of one token, turned by its KV
+// position or, with `kRotaryRows`, by its own rotary position. One warp.
+template <bool kRotaryRows>
+__device__ __forceinline__ void write_index_q(
+    const __half* __restrict__ qk_raw,  // [T, (idx_heads + 1) * 128]
+    const __half* __restrict__ q_norm_w,
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions, __half* __restrict__ q_idx_out,
+    int32_t row_head, int32_t idx_heads, int32_t lane, float rms_eps,
+    const RotaryRows& rope) {
+  const int32_t tok = row_head / idx_heads;
+  const int32_t h = row_head - tok * idx_heads;
+  const uint2 raw = load_row4(
+      qk_raw + (static_cast<int64_t>(tok) * (idx_heads + 1) + h) * 128, lane);
+  const uint2 norm_w = load_row4(q_norm_w, lane);
+  int3 at;
+  if constexpr (kRotaryRows) {
+    at = rope.at(tok);
+  } else {
+    const int32_t pos = __ldg(positions + tok);
+    at = make_int3(pos, pos, pos);
+  }
+  at = make_int3(max(at.x, 0), max(at.y, 0), max(at.z, 0));
+  const RotaryLane turn =
+      load_rotary_lane<kRotaryRows>(cos_sin_cache, at, rope, lane);
+
+  const half2 q01 = *reinterpret_cast<const half2*>(&raw.x);
+  const half2 q23 = *reinterpret_cast<const half2*>(&raw.y);
+  float v0 = __low2float(q01);
+  float v1 = __high2float(q01);
+  float v2 = __low2float(q23);
+  float v3 = __high2float(q23);
+  rmsnorm_neox_rope_d128_r64_warp(v0, v1, v2, v3, norm_w, turn, lane, rms_eps);
+
+  const half2 o01 = __floats2half2_rn(v0, v1);
+  const half2 o23 = __floats2half2_rn(v2, v3);
+  uint2 out;
+  out.x = *reinterpret_cast<const unsigned int*>(&o01);
+  out.y = *reinterpret_cast<const unsigned int*>(&o23);
+  store_row4(q_idx_out + static_cast<int64_t>(row_head) * 128, lane, out);
+}
+
+// Where the four raw K rows of a group give their compressed key.
+struct IndexRow {
+  int32_t phys_block = -1;  // < 0: none
+  int32_t page_off = 0;
+};
+
+// Index row of the group that a token at KV position `pos` completes.
+__device__ __forceinline__ IndexRow find_index_row(const int32_t* block_table,
+                                                   int32_t seq, int32_t pos,
+                                                   int32_t page_size_idx,
+                                                   int32_t max_pages) {
+  IndexRow row;
+  // Only every 4th token (pos == 3, 7, 11, ...) completes a group.
+  if (pos < 3 || (pos & 3) != 3) return row;
+  const int32_t cblock = pos >> 2;
+  const int32_t logical_page = cblock / page_size_idx;
+  row.page_off = cblock - logical_page * page_size_idx;
+  if (logical_page < max_pages) {
+    row.phys_block = __ldg(block_table + static_cast<int64_t>(seq) * max_pages +
+                           logical_page);
+  }
+  return row;
+}
+
+// Compressed key of four raw K rows: their mean, normed and turned. One warp.
+__device__ __forceinline__ void write_index_k(
+    void* __restrict__ k_idx_cache, const IndexRow& row, uint2 cur0, uint2 cur1,
+    uint2 cur2, uint2 cur3, uint2 norm_w, const RotaryLane& turn,
+    int32_t page_size_idx, int32_t lane, float rms_eps,
+    onecat::qsa_index::Codec idx_codec) {
+  const half2 a01 = *reinterpret_cast<const half2*>(&cur0.x);
+  const half2 a23 = *reinterpret_cast<const half2*>(&cur0.y);
+  const half2 b01 = *reinterpret_cast<const half2*>(&cur1.x);
+  const half2 b23 = *reinterpret_cast<const half2*>(&cur1.y);
+  const half2 c01 = *reinterpret_cast<const half2*>(&cur2.x);
+  const half2 c23 = *reinterpret_cast<const half2*>(&cur2.y);
+  const half2 d01 = *reinterpret_cast<const half2*>(&cur3.x);
+  const half2 d23 = *reinterpret_cast<const half2*>(&cur3.y);
+  float v0 = (__low2float(a01) + __low2float(b01) + __low2float(c01) +
+              __low2float(d01)) *
+             0.25f;
+  float v1 = (__high2float(a01) + __high2float(b01) + __high2float(c01) +
+              __high2float(d01)) *
+             0.25f;
+  float v2 = (__low2float(a23) + __low2float(b23) + __low2float(c23) +
+              __low2float(d23)) *
+             0.25f;
+  float v3 = (__high2float(a23) + __high2float(b23) + __high2float(c23) +
+              __high2float(d23)) *
+             0.25f;
+  rmsnorm_neox_rope_d128_r64_warp(v0, v1, v2, v3, norm_w, turn, lane, rms_eps);
+  onecat::qsa_index::store_row(k_idx_cache, row.phys_block, row.page_off,
+                               page_size_idx, __floats2half2_rn(v0, v1),
+                               __floats2half2_rn(v2, v3), lane, idx_codec);
+}
+
+template <bool kRotaryRows>
 __global__ __launch_bounds__(128, 4) void qsa_pre_index_q_d128_r64_kernel(
     const __half* __restrict__ qk_raw,  // [T, (idx_heads + 1) * 128]
     const __half* __restrict__ q_norm_w,
     const float* __restrict__ cos_sin_cache,
     const int32_t* __restrict__ positions, __half* __restrict__ q_idx_out,
-    int32_t num_tokens, int32_t idx_heads, float rms_eps) {
+    int32_t num_tokens, int32_t idx_heads, float rms_eps, RotaryRows rope) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
   const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
   const int32_t row_head = static_cast<int32_t>(blockIdx.x) * 4 + warp;
-  const int32_t total = num_tokens * idx_heads;
-  if (row_head >= total) {
+  if (row_head >= num_tokens * idx_heads) {
     return;
   }
-  const int32_t tok = row_head / idx_heads;
-  const int32_t h = row_head - tok * idx_heads;
-  const int32_t pos = __ldg(positions + tok);
-  const int32_t safe_pos = (pos >= 0) ? pos : 0;
-
-  const __half* src = qk_raw +
-                      (static_cast<int64_t>(tok) * (idx_heads + 1) + h) * 128 +
-                      lane * 4;
-  const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(src));
-  const half2 q01 = *reinterpret_cast<const half2*>(&qraw.x);
-  const half2 q23 = *reinterpret_cast<const half2*>(&qraw.y);
-  float v0 = __low2float(q01);
-  float v1 = __high2float(q01);
-  float v2 = __low2float(q23);
-  float v3 = __high2float(q23);
-
-  rmsnorm_neox_rope_d128_r64_warp(
-      v0, v1, v2, v3, q_norm_w,
-      cos_sin_cache + static_cast<int64_t>(safe_pos) * 64, lane, rms_eps);
-
-  const half2 o01 = __floats2half2_rn(v0, v1);
-  const half2 o23 = __floats2half2_rn(v2, v3);
-  uint2 out_v;
-  out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-  out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-  *reinterpret_cast<uint2*>(q_idx_out + static_cast<int64_t>(row_head) * 128 +
-                            lane * 4) = out_v;
+  write_index_q<kRotaryRows>(qk_raw, q_norm_w, cos_sin_cache, positions,
+                             q_idx_out, row_head, idx_heads, lane, rms_eps,
+                             rope);
 }
 
+template <bool kRotaryRows>
 __global__
 __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
     const __half* __restrict__ qk_raw,  // [T, (idx_heads + 1) * 128]
@@ -107,11 +227,11 @@ __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ state_slots,
-    const __half* __restrict__ raw_k_ring,  // [max_slots, 4, 128]
+    const __half* __restrict__ raw_k_ring,  // see qsa_index_rotary.cuh
     void* __restrict__ k_idx_cache,         // see qsa_index_codec.cuh
     int32_t num_seqs, int32_t num_tokens, int32_t idx_heads,
     int32_t page_size_idx, int32_t max_pages, float rms_eps,
-    onecat::qsa_index::Codec idx_codec) {
+    onecat::qsa_index::Codec idx_codec, RotaryRows rope) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
   const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
   const int32_t tok = static_cast<int32_t>(blockIdx.x) * 4 + warp;
@@ -120,11 +240,12 @@ __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
   }
 
   const int32_t pos = __ldg(positions + tok);
-  // Only every 4th token (pos == 3, 7, 11, ...) completes a 4-token compressed
-  // group.
-  if (pos < 3 || ((pos + 1) & 3) != 0) {
+  if (pos < 3 || (pos & 3) != 3) {
     return;
   }
+  // The group turns by its first token.
+  int3 at = make_int3(pos - 3, pos - 3, pos - 3);
+  if constexpr (kRotaryRows) at = rope.at(max(tok - 3, 0));
 
   const int32_t seq = find_seq_for_token(tok, query_start_loc, num_seqs);
   const int32_t seq_start = __ldg(query_start_loc + seq);
@@ -132,67 +253,102 @@ __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
   if (slot < 0) {
     return;
   }
-  const int32_t cblock = pos >> 2;
-  const int32_t logical_page = cblock / page_size_idx;
-  const int32_t page_off = cblock - logical_page * page_size_idx;
-  if (logical_page < 0 || logical_page >= max_pages) {
-    return;
+  if constexpr (kRotaryRows) {
+    if (tok - 3 < seq_start) {
+      at = onecat::qsa_index::group_position(
+          pos - 3, onecat::qsa_index::load_group_entry(raw_k_ring, slot));
+    }
   }
-  const int32_t phys_block =
-      __ldg(block_table + static_cast<int64_t>(seq) * max_pages + logical_page);
-  if (phys_block < 0) {
+  const IndexRow row =
+      find_index_row(block_table, seq, pos, page_size_idx, max_pages);
+  if (row.phys_block < 0) {
     return;
   }
 
-  const int32_t chunk_start_pos = pos - (tok - seq_start);
-  const int32_t qk_stride = (idx_heads + 1) * 128;
-  const int32_t k_col_off = idx_heads * 128;
-
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const uint2 norm_w = load_row4(k_norm_w, lane);
+  uint2 cur[4];
 #pragma unroll
   for (int32_t g = 0; g < 4; ++g) {
-    const int32_t p = pos - 3 + g;
-    const __half* src_ptr;
-    if (p >= chunk_start_pos) {
-      const int32_t r = seq_start + (p - chunk_start_pos);
-      src_ptr =
-          qk_raw + static_cast<int64_t>(r) * qk_stride + k_col_off + lane * 4;
-    } else {
-      src_ptr = raw_k_ring + (static_cast<int64_t>(slot) * 4 + (p & 3)) * 128 +
-                lane * 4;
-    }
-    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src_ptr));
-    const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
-    const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
-    a0 += __low2float(h01);
-    a1 += __high2float(h01);
-    a2 += __low2float(h23);
-    a3 += __high2float(h23);
+    const int32_t r = tok - 3 + g;
+    cur[g] = load_row4(
+        r >= seq_start
+            ? qk_raw + (static_cast<int64_t>(r) * (idx_heads + 1) + idx_heads) *
+                           128
+            : raw_k_ring + static_cast<int64_t>(slot) * kRingSlotHalves +
+                  g * 128,
+        lane);
   }
-  a0 *= 0.25f;
-  a1 *= 0.25f;
-  a2 *= 0.25f;
-  a3 *= 0.25f;
-
-  // Apply GemmaRMSNorm(k_layernorm) + NeoX RoPE at first_position = pos - 3.
-  const int32_t first_pos = pos - 3;
-  rmsnorm_neox_rope_d128_r64_warp(
-      a0, a1, a2, a3, k_norm_w,
-      cos_sin_cache + static_cast<int64_t>(first_pos) * 64, lane, rms_eps);
-
-  const half2 o01 = __floats2half2_rn(a0, a1);
-  const half2 o23 = __floats2half2_rn(a2, a3);
-  onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off, page_size_idx,
-                               o01, o23, lane, idx_codec);
+  const RotaryLane turn =
+      load_rotary_lane<kRotaryRows>(cos_sin_cache, at, rope, lane);
+  write_index_k(k_idx_cache, row, cur[0], cur[1], cur[2], cur[3], norm_w, turn,
+                page_size_idx, lane, rms_eps, idx_codec);
 }
 
+__device__ __forceinline__ __half* ring_rows(__half* raw_k_ring, int32_t slot) {
+  return raw_k_ring + static_cast<int64_t>(slot) * kRingSlotHalves;
+}
+
+// The four raw K rows of a ring slot, one lane of each.
+struct RingRows {
+  uint2 k0, k1, k2, k3;
+
+  __device__ __forceinline__ void load(const __half* rows, int32_t lane) {
+    k0 = load_row4(rows + 0 * 128, lane);
+    k1 = load_row4(rows + 1 * 128, lane);
+    k2 = load_row4(rows + 2 * 128, lane);
+    k3 = load_row4(rows + 3 * 128, lane);
+  }
+
+  __device__ __forceinline__ void store(__half* rows, int32_t lane) const {
+    store_row4(rows + 0 * 128, lane, k0);
+    store_row4(rows + 1 * 128, lane, k1);
+    store_row4(rows + 2 * 128, lane, k2);
+    store_row4(rows + 3 * 128, lane, k3);
+  }
+
+  // Puts the raw K row of the token at `pos` in its place. Selects instead of
+  // branches: the row is used whatever `pos` says, so its load overlaps the one
+  // of `pos` and, unrolled, those of the next steps.
+  __device__ __forceinline__ void take(int32_t pos, uint2 raw) {
+    const int32_t row = (pos >= 0) ? (pos & 3) : -1;
+    k0.x = (row == 0) ? raw.x : k0.x;
+    k0.y = (row == 0) ? raw.y : k0.y;
+    k1.x = (row == 1) ? raw.x : k1.x;
+    k1.y = (row == 1) ? raw.y : k1.y;
+    k2.x = (row == 2) ? raw.x : k2.x;
+    k2.y = (row == 2) ? raw.y : k2.y;
+    k3.x = (row == 3) ? raw.x : k3.x;
+    k3.y = (row == 3) ? raw.y : k3.y;
+  }
+};
+
+// Ring entries of a speculative step: after every token, that of the group the
+// token belongs to, which started in this step or before it (`old`). One warp,
+// 32 tokens at a time.
+__device__ __forceinline__ void store_group_entries(
+    const RotaryRows& rope, const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ out_state_slots,
+    __half* __restrict__ raw_k_ring, int32_t seq_start, int32_t seq_end,
+    int4 old, int32_t lane) {
+  for (int32_t tok = seq_start + lane; tok < seq_end; tok += 32) {
+    const int32_t dst_slot = __ldg(out_state_slots + tok);
+    if (dst_slot < 0) continue;
+    const int32_t pos = __ldg(positions + tok);
+    const int32_t first = tok - (pos & 3);
+    onecat::qsa_index::store_group_entry(
+        raw_k_ring, dst_slot,
+        first >= seq_start ? rope.group_entry(first, pos & ~3) : old);
+  }
+}
+
+template <bool kRotaryRows>
 __global__ __launch_bounds__(128, 4) void qsa_pre_index_k_ring_update_kernel(
     const __half* __restrict__ qk_raw, const int32_t* __restrict__ positions,
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ out_state_slots,
-    __half* __restrict__ raw_k_ring,  // [max_slots, 4, 128]
-    int32_t num_seqs, int32_t idx_heads) {
+    __half* __restrict__ raw_k_ring,  // see qsa_index_rotary.cuh
+    int32_t num_seqs, int32_t idx_heads, RotaryRows rope) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
   const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
   const int32_t seq = static_cast<int32_t>(blockIdx.x) * 4 + warp;
@@ -211,67 +367,236 @@ __global__ __launch_bounds__(128, 4) void qsa_pre_index_k_ring_update_kernel(
   }
 
   const int32_t qk_stride = (idx_heads + 1) * 128;
-  const int32_t k_col_off = idx_heads * 128;
+  const __half* k_raw = qk_raw + idx_heads * 128;
+  __half* in_rows = ring_rows(raw_k_ring, in_slot);
 
   if (out_state_slots == nullptr) {
-    const int32_t keep = (seq_len < 4) ? seq_len : 4;
-    for (int32_t i = 0; i < keep; ++i) {
-      const int32_t tok = seq_end - keep + i;
-      const int32_t pos = __ldg(positions + tok);
-      if (pos < 0) {
-        continue;
-      }
-      const __half* src =
-          qk_raw + static_cast<int64_t>(tok) * qk_stride + k_col_off + lane * 4;
-      const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src));
-      *reinterpret_cast<uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + (pos & 3)) * 128 +
-          lane * 4) = raw;
-    }
-  } else {
-    // Snapshot initial 4 ring entries in scalar regs (zero lmem!).
-    const uint2 r0 = __ldg(reinterpret_cast<const uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 0) * 128 + lane * 4));
-    const uint2 r1 = __ldg(reinterpret_cast<const uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 1) * 128 + lane * 4));
-    const uint2 r2 = __ldg(reinterpret_cast<const uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 2) * 128 + lane * 4));
-    const uint2 r3 = __ldg(reinterpret_cast<const uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 3) * 128 + lane * 4));
-    uint2 cur0 = r0, cur1 = r1, cur2 = r2, cur3 = r3;
-    for (int32_t step = 0; step < seq_len; ++step) {
-      const int32_t tok = seq_start + step;
-      const int32_t pos = __ldg(positions + tok);
-      if (pos >= 0) {
-        const __half* src = qk_raw + static_cast<int64_t>(tok) * qk_stride +
-                            k_col_off + lane * 4;
-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src));
-        const int32_t idx = pos & 3;
-        if (idx == 0)
-          cur0 = raw;
-        else if (idx == 1)
-          cur1 = raw;
-        else if (idx == 2)
-          cur2 = raw;
-        else
-          cur3 = raw;
-      }
-      const int32_t dst_slot = __ldg(out_state_slots + tok);
-      if (dst_slot >= 0) {
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 0) * 128 +
-            lane * 4) = cur0;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 1) * 128 +
-            lane * 4) = cur1;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 2) * 128 +
-            lane * 4) = cur2;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 3) * 128 +
-            lane * 4) = cur3;
+    // The last four tokens, all loads ahead of the stores.
+    int32_t pos[4];
+    uint2 raw[4];
+    int3 at[4];
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      const int32_t tok = seq_end - 4 + i;
+      pos[i] = -1;
+      if (tok >= seq_start) {
+        pos[i] = __ldg(positions + tok);
+        raw[i] = load_row4(k_raw + static_cast<int64_t>(tok) * qk_stride, lane);
+        if constexpr (kRotaryRows) at[i] = rope.at(tok);
       }
     }
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      if (pos[i] < 0) continue;
+      store_row4(in_rows + (pos[i] & 3) * 128, lane, raw[i]);
+      if constexpr (kRotaryRows) {
+        if (lane == 0 && (pos[i] & 3) == 0) {
+          onecat::qsa_index::store_group_entry(
+              raw_k_ring, in_slot,
+              onecat::qsa_index::group_entry(at[i], pos[i]));
+        }
+      }
+    }
+    return;
+  }
+
+  // Snapshot initial 4 ring entries in scalar regs (zero lmem!).
+  RingRows cur;
+  cur.load(in_rows, lane);
+  if constexpr (kRotaryRows) {
+    store_group_entries(
+        rope, positions, out_state_slots, raw_k_ring, seq_start, seq_end,
+        onecat::qsa_index::load_group_entry(raw_k_ring, in_slot), lane);
+  }
+  for (int32_t tok = seq_start; tok < seq_end; ++tok) {
+    const int32_t pos = __ldg(positions + tok);
+    const int32_t dst_slot = __ldg(out_state_slots + tok);
+    cur.take(pos,
+             load_row4(k_raw + static_cast<int64_t>(tok) * qk_stride, lane));
+    if (dst_slot >= 0) {
+      cur.store(ring_rows(raw_k_ring, dst_slot), lane);
+    }
+  }
+}
+
+// Shared memory of a step of at most 8 tokens: the ring slot it goes on from
+// and what each token brings.
+struct RingStep {
+  __align__(16) uint2 old_k[4][32];
+  __align__(16) uint2 new_k[8][32];
+  int32_t pos[8];
+  int4 group_old;  // entries, see qsa_index_rotary.cuh
+  int4 group_new[8];
+};
+
+// The <= 8 tokens [seq_start, seq_end) of one request, a warp each: every token
+// computes its ring state, compressed-K row and out_state_slots write at the
+// same time, in O(1) latency. All 256 threads of the block call it.
+template <bool kRotaryRows>
+__device__ __forceinline__ void index_ring_step(
+    RingStep& sm, const __half* __restrict__ k_raw,
+    const __half* __restrict__ k_norm_w,
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ out_state_slots,
+    __half* __restrict__ raw_k_ring, void* __restrict__ k_idx_cache,
+    int32_t seq, int32_t in_slot, int32_t seq_start, int32_t seq_end,
+    int32_t qk_stride, int32_t page_size_idx, int32_t max_pages, int32_t warp,
+    int32_t lane, float rms_eps, onecat::qsa_index::Codec idx_codec,
+    const RotaryRows& rope) {
+  const int32_t tok = seq_start + warp;
+  const bool active = tok < seq_end;
+
+  // First everything whose address is known, then what waits for `pos`.
+  uint2 old_k = make_uint2(0, 0), new_k = old_k, norm_w = old_k;
+  int4 group_old = make_int4(0, 0, 0, 0);
+  int3 at = make_int3(0, 0, 0);
+  int32_t pos = -1, dst_slot = -1;
+  if (warp < 4) {
+    old_k = load_row4(ring_rows(raw_k_ring, in_slot) + warp * 128, lane);
+    if constexpr (kRotaryRows) {
+      group_old = onecat::qsa_index::load_group_entry(raw_k_ring, in_slot);
+    }
+  }
+  if (active) {
+    pos = __ldg(positions + tok);
+    new_k = load_row4(k_raw + static_cast<int64_t>(tok) * qk_stride, lane);
+    norm_w = load_row4(k_norm_w, lane);
+    if (out_state_slots != nullptr) {
+      dst_slot = __ldg(out_state_slots + tok);
+    } else if (tok == seq_end - 1) {
+      dst_slot = in_slot;
+    }
+    if constexpr (kRotaryRows) at = rope.at(tok);
+  }
+  const IndexRow row =
+      find_index_row(block_table, seq, pos, page_size_idx, max_pages);
+
+  if (warp < 4) sm.old_k[warp][lane] = old_k;
+  if (active) {
+    sm.new_k[warp][lane] = new_k;
+    if (lane == 0) sm.pos[warp] = pos;
+  }
+  if constexpr (kRotaryRows) {
+    if (lane == 0) {
+      if (warp == 0) sm.group_old = group_old;
+      if (active) {
+        sm.group_new[warp] = onecat::qsa_index::group_entry(at, pos);
+      }
+    }
+  }
+  __syncthreads();
+  if (!active) return;
+
+  int32_t src0 = -1, src1 = -1, src2 = -1, src3 = -1;
+  for (int32_t s = 0; s <= warp; ++s) {
+    const int32_t ps = sm.pos[s];
+    if (ps >= 0) {
+      const int32_t m = ps & 3;
+      if (m == 0)
+        src0 = s;
+      else if (m == 1)
+        src1 = s;
+      else if (m == 2)
+        src2 = s;
+      else
+        src3 = s;
+    }
+  }
+  RingRows cur;
+  cur.k0 = (src0 >= 0) ? sm.new_k[src0][lane] : sm.old_k[0][lane];
+  cur.k1 = (src1 >= 0) ? sm.new_k[src1][lane] : sm.old_k[1][lane];
+  cur.k2 = (src2 >= 0) ? sm.new_k[src2][lane] : sm.old_k[2][lane];
+  cur.k3 = (src3 >= 0) ? sm.new_k[src3][lane] : sm.old_k[3][lane];
+  // Entry of the latest group start up to this token: that of the ring's first
+  // row, hence of the group this token completes, if it completes one.
+  int4 group = make_int4(0, 0, 0, 0);
+  if constexpr (kRotaryRows) {
+    group = (src0 >= 0) ? sm.group_new[src0] : sm.group_old;
+  }
+
+  if (row.phys_block >= 0) {
+    int3 first = make_int3(pos - 3, pos - 3, pos - 3);
+    if constexpr (kRotaryRows) {
+      first = onecat::qsa_index::group_position(pos - 3, group);
+    }
+    const RotaryLane turn =
+        load_rotary_lane<kRotaryRows>(cos_sin_cache, first, rope, lane);
+    write_index_k(k_idx_cache, row, cur.k0, cur.k1, cur.k2, cur.k3, norm_w,
+                  turn, page_size_idx, lane, rms_eps, idx_codec);
+  }
+  if (dst_slot >= 0) {
+    if constexpr (kRotaryRows) {
+      if (lane == 0) {
+        onecat::qsa_index::store_group_entry(raw_k_ring, dst_slot, group);
+      }
+    }
+    cur.store(ring_rows(raw_k_ring, dst_slot), lane);
+  }
+}
+
+// One token of a step of more than 8, on its own: the raw K rows of the ring
+// after it are those of the tokens before it, or of the ring slot. One warp;
+// the first round of the block's eight reads that slot before any warp writes.
+template <bool kRotaryRows>
+__device__ __forceinline__ void index_token_step(
+    const __half* __restrict__ k_raw, uint2 norm_w,
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ out_state_slots,
+    __half* __restrict__ raw_k_ring, void* __restrict__ k_idx_cache,
+    int32_t seq, int32_t in_slot, int32_t seq_start, int32_t seq_end,
+    int32_t tok, int32_t qk_stride, int32_t page_size_idx, int32_t max_pages,
+    int32_t lane, float rms_eps, onecat::qsa_index::Codec idx_codec,
+    const RotaryRows& rope) {
+  const int32_t pos = __ldg(positions + tok);
+  int32_t dst_slot = (tok == seq_end - 1) ? in_slot : -1;
+  if (out_state_slots != nullptr) dst_slot = __ldg(out_state_slots + tok);
+
+  const __half* in_rows = ring_rows(raw_k_ring, in_slot);
+  uint2 cur[4];
+#pragma unroll
+  for (int32_t m = 0; m < 4; ++m) {
+    const int32_t from = tok - ((pos - m) & 3);
+    cur[m] = load_row4(
+        from >= seq_start ? k_raw + static_cast<int64_t>(from) * qk_stride
+                          : in_rows + m * 128,
+        lane);
+  }
+  const IndexRow row =
+      find_index_row(block_table, seq, pos, page_size_idx, max_pages);
+  const int32_t first_pos = pos & ~3;
+  int4 group = make_int4(0, 0, 0, 0);
+  if constexpr (kRotaryRows) {
+    const int32_t first = tok - (pos & 3);
+    group = (first >= seq_start)
+                ? rope.group_entry(first, first_pos)
+                : onecat::qsa_index::load_group_entry(raw_k_ring, in_slot);
+  }
+  RotaryLane turn{};
+  if (row.phys_block >= 0) {
+    int3 at = make_int3(first_pos, first_pos, first_pos);
+    if constexpr (kRotaryRows) {
+      at = onecat::qsa_index::group_position(first_pos, group);
+    }
+    turn = load_rotary_lane<kRotaryRows>(cos_sin_cache, at, rope, lane);
+  }
+  if (tok < seq_start + 8) __syncthreads();
+
+  if (row.phys_block >= 0) {
+    write_index_k(k_idx_cache, row, cur[0], cur[1], cur[2], cur[3], norm_w,
+                  turn, page_size_idx, lane, rms_eps, idx_codec);
+  }
+  if (pos >= 0 && dst_slot >= 0) {
+    if constexpr (kRotaryRows) {
+      if (lane == 0) {
+        onecat::qsa_index::store_group_entry(raw_k_ring, dst_slot, group);
+      }
+    }
+    RingRows{cur[0], cur[1], cur[2], cur[3]}.store(
+        ring_rows(raw_k_ring, dst_slot), lane);
   }
 }
 
@@ -280,6 +605,7 @@ __global__ __launch_bounds__(128, 4) void qsa_pre_index_k_ring_update_kernel(
 // (in-place or speculative out_state_slots) into 1 launch (ZERO lmem!).
 // Uses 8 warps/CTA (256 threads): 1 warp per token step for seq_len <= 8 so all
 // speculative ring-state writes & compressed-K updates execute in parallel!
+template <bool kRotaryRows>
 __global__
 __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
     const __half* __restrict__ qk_raw, const __half* __restrict__ q_norm_w,
@@ -293,10 +619,9 @@ __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
     __half* __restrict__ raw_k_ring, void* __restrict__ k_idx_cache,
     __half* __restrict__ q_idx_out, int32_t num_seqs, int32_t num_tokens,
     int32_t idx_heads, int32_t page_size_idx, int32_t max_pages,
-    int32_t q_blocks, float rms_eps, onecat::qsa_index::Codec idx_codec) {
-  __shared__ __align__(16) uint2 s_old[4][32];
-  __shared__ __align__(16) uint2 s_new[8][32];
-  __shared__ int32_t s_pos[8];
+    int32_t q_blocks, float rms_eps, onecat::qsa_index::Codec idx_codec,
+    RotaryRows rope) {
+  __shared__ RingStep sm;
 
   const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
   const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
@@ -305,263 +630,40 @@ __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
   if (bx < q_blocks) {
     const int32_t row_head = bx * 8 + warp;
     if (row_head >= num_tokens * idx_heads) return;
-    const int32_t tok = row_head / idx_heads;
-    const int32_t h = row_head - tok * idx_heads;
-    const int32_t pos = __ldg(positions + tok);
-    const int32_t safe_pos = (pos >= 0) ? pos : 0;
-    const __half* src = qk_raw +
-                        (static_cast<int64_t>(tok) * (idx_heads + 1) + h) * 128 +
-                        lane * 4;
-    const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(src));
-    const half2 q01 = *reinterpret_cast<const half2*>(&qraw.x);
-    const half2 q23 = *reinterpret_cast<const half2*>(&qraw.y);
-    float v0 = __low2float(q01), v1 = __high2float(q01);
-    float v2 = __low2float(q23), v3 = __high2float(q23);
-    rmsnorm_neox_rope_d128_r64_warp(
-        v0, v1, v2, v3, q_norm_w,
-        cos_sin_cache + static_cast<int64_t>(safe_pos) * 64, lane, rms_eps);
-    const half2 o01 = __floats2half2_rn(v0, v1);
-    const half2 o23 = __floats2half2_rn(v2, v3);
-    uint2 out_v;
-    out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-    out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-    *reinterpret_cast<uint2*>(q_idx_out + static_cast<int64_t>(row_head) * 128 +
-                              lane * 4) = out_v;
+    write_index_q<kRotaryRows>(qk_raw, q_norm_w, cos_sin_cache, positions,
+                               q_idx_out, row_head, idx_heads, lane, rms_eps,
+                               rope);
     return;
   }
 
   const int32_t seq = bx - q_blocks;
   if (seq >= num_seqs) return;
   const int32_t in_slot = __ldg(state_slots + seq);
-  if (in_slot < 0) return;
   const int32_t seq_start = __ldg(query_start_loc + seq);
   const int32_t seq_end = __ldg(query_start_loc + seq + 1);
+  if (in_slot < 0) return;
   const int32_t seq_len = seq_end - seq_start;
   if (seq_len <= 0) return;
 
   const int32_t qk_stride = (idx_heads + 1) * 128;
-  const int32_t k_col_off = idx_heads * 128;
+  const __half* k_raw = qk_raw + idx_heads * 128;
 
-  // Fast 8-warp parallel path for speculative decode/verify (seq_len <= 8):
-  // All <= 8 steps compute their ring state, compressed-K writes, and
-  // out_state_slots writes simultaneously in O(1) latency!
   if (seq_len <= 8) {
-    if (warp < 4) {
-      s_old[warp][lane] = __ldg(reinterpret_cast<const uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + warp) * 128 +
-          lane * 4));
-    }
-    if (warp < seq_len) {
-      const int32_t tok = seq_start + warp;
-      const int32_t pos = __ldg(positions + tok);
-      if (lane == 0) s_pos[warp] = pos;
-      if (pos >= 0) {
-        s_new[warp][lane] = __ldg(reinterpret_cast<const uint2*>(
-            qk_raw + static_cast<int64_t>(tok) * qk_stride + k_col_off +
-            lane * 4));
-      }
-    }
-    __syncthreads();
-
-    if (warp < seq_len) {
-      int32_t src0 = -1, src1 = -1, src2 = -1, src3 = -1;
-      for (int32_t s = 0; s <= warp; ++s) {
-        const int32_t ps = s_pos[s];
-        if (ps >= 0) {
-          const int32_t m = ps & 3;
-          if (m == 0)
-            src0 = s;
-          else if (m == 1)
-            src1 = s;
-          else if (m == 2)
-            src2 = s;
-          else
-            src3 = s;
-        }
-      }
-      const uint2 cur0 = (src0 >= 0) ? s_new[src0][lane] : s_old[0][lane];
-      const uint2 cur1 = (src1 >= 0) ? s_new[src1][lane] : s_old[1][lane];
-      const uint2 cur2 = (src2 >= 0) ? s_new[src2][lane] : s_old[2][lane];
-      const uint2 cur3 = (src3 >= 0) ? s_new[src3][lane] : s_old[3][lane];
-
-      const int32_t pos = s_pos[warp];
-      if (pos >= 3 && (pos & 3) == 3) {
-        const int32_t cblock = pos >> 2;
-        const int32_t logical_page = cblock / page_size_idx;
-        const int32_t page_off = cblock - logical_page * page_size_idx;
-        if (logical_page >= 0 && logical_page < max_pages) {
-          const int32_t phys_block = __ldg(
-              block_table + static_cast<int64_t>(seq) * max_pages +
-              logical_page);
-          if (phys_block >= 0) {
-            const half2 a01 = *reinterpret_cast<const half2*>(&cur0.x);
-            const half2 a23 = *reinterpret_cast<const half2*>(&cur0.y);
-            const half2 b01 = *reinterpret_cast<const half2*>(&cur1.x);
-            const half2 b23 = *reinterpret_cast<const half2*>(&cur1.y);
-            const half2 c01 = *reinterpret_cast<const half2*>(&cur2.x);
-            const half2 c23 = *reinterpret_cast<const half2*>(&cur2.y);
-            const half2 d01 = *reinterpret_cast<const half2*>(&cur3.x);
-            const half2 d23 = *reinterpret_cast<const half2*>(&cur3.y);
-            float v0 = (__low2float(a01) + __low2float(b01) + __low2float(c01) +
-                        __low2float(d01)) *
-                       0.25f;
-            float v1 = (__high2float(a01) + __high2float(b01) +
-                        __high2float(c01) + __high2float(d01)) *
-                       0.25f;
-            float v2 = (__low2float(a23) + __low2float(b23) + __low2float(c23) +
-                        __low2float(d23)) *
-                       0.25f;
-            float v3 = (__high2float(a23) + __high2float(b23) +
-                        __high2float(c23) + __high2float(d23)) *
-                       0.25f;
-            rmsnorm_neox_rope_d128_r64_warp(
-                v0, v1, v2, v3, k_norm_w,
-                cos_sin_cache + static_cast<int64_t>(pos - 3) * 64, lane,
-                rms_eps);
-            const half2 o01 = __floats2half2_rn(v0, v1);
-            const half2 o23 = __floats2half2_rn(v2, v3);
-            onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
-                                         page_size_idx, o01, o23, lane,
-                                         idx_codec);
-          }
-        }
-      }
-
-      if (out_state_slots != nullptr) {
-        const int32_t dst_slot = __ldg(out_state_slots + seq_start + warp);
-        if (dst_slot >= 0) {
-          *reinterpret_cast<uint2*>(
-              raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 0) * 128 +
-              lane * 4) = cur0;
-          *reinterpret_cast<uint2*>(
-              raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 1) * 128 +
-              lane * 4) = cur1;
-          *reinterpret_cast<uint2*>(
-              raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 2) * 128 +
-              lane * 4) = cur2;
-          *reinterpret_cast<uint2*>(
-              raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 3) * 128 +
-              lane * 4) = cur3;
-        }
-      } else if (warp == seq_len - 1) {
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 0) * 128 +
-            lane * 4) = cur0;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 1) * 128 +
-            lane * 4) = cur1;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 2) * 128 +
-            lane * 4) = cur2;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 3) * 128 +
-            lane * 4) = cur3;
-      }
-    }
+    index_ring_step<kRotaryRows>(
+        sm, k_raw, k_norm_w, cos_sin_cache, positions, block_table,
+        out_state_slots, raw_k_ring, k_idx_cache, seq, in_slot, seq_start,
+        seq_end, qk_stride, page_size_idx, max_pages, warp, lane, rms_eps,
+        idx_codec, rope);
     return;
   }
 
-  // Fallback for small prefill with seq_len > 8 (warp 0 runs sequentially).
-  if (warp != 0) return;
-
-  uint2 cur0 = __ldg(reinterpret_cast<const uint2*>(
-      raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 0) * 128 + lane * 4));
-  uint2 cur1 = __ldg(reinterpret_cast<const uint2*>(
-      raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 1) * 128 + lane * 4));
-  uint2 cur2 = __ldg(reinterpret_cast<const uint2*>(
-      raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 2) * 128 + lane * 4));
-  uint2 cur3 = __ldg(reinterpret_cast<const uint2*>(
-      raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 3) * 128 + lane * 4));
-
-  for (int32_t step = 0; step < seq_len; ++step) {
-    const int32_t tok = seq_start + step;
-    const int32_t pos = __ldg(positions + tok);
-    if (pos >= 0) {
-      const __half* src = qk_raw + static_cast<int64_t>(tok) * qk_stride +
-                          k_col_off + lane * 4;
-      const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src));
-      const int32_t idx = pos & 3;
-      if (idx == 0)
-        cur0 = raw;
-      else if (idx == 1)
-        cur1 = raw;
-      else if (idx == 2)
-        cur2 = raw;
-      else
-        cur3 = raw;
-
-      if (pos >= 3 && idx == 3) {
-        const int32_t cblock = pos >> 2;
-        const int32_t logical_page = cblock / page_size_idx;
-        const int32_t page_off = cblock - logical_page * page_size_idx;
-        if (logical_page >= 0 && logical_page < max_pages) {
-          const int32_t phys_block = __ldg(
-              block_table + static_cast<int64_t>(seq) * max_pages + logical_page);
-          if (phys_block >= 0) {
-            const half2 a01 = *reinterpret_cast<const half2*>(&cur0.x);
-            const half2 a23 = *reinterpret_cast<const half2*>(&cur0.y);
-            const half2 b01 = *reinterpret_cast<const half2*>(&cur1.x);
-            const half2 b23 = *reinterpret_cast<const half2*>(&cur1.y);
-            const half2 c01 = *reinterpret_cast<const half2*>(&cur2.x);
-            const half2 c23 = *reinterpret_cast<const half2*>(&cur2.y);
-            const half2 d01 = *reinterpret_cast<const half2*>(&cur3.x);
-            const half2 d23 = *reinterpret_cast<const half2*>(&cur3.y);
-            float v0 = (__low2float(a01) + __low2float(b01) + __low2float(c01) +
-                        __low2float(d01)) *
-                       0.25f;
-            float v1 = (__high2float(a01) + __high2float(b01) +
-                        __high2float(c01) + __high2float(d01)) *
-                       0.25f;
-            float v2 = (__low2float(a23) + __low2float(b23) + __low2float(c23) +
-                        __low2float(d23)) *
-                       0.25f;
-            float v3 = (__high2float(a23) + __high2float(b23) +
-                        __high2float(c23) + __high2float(d23)) *
-                       0.25f;
-            rmsnorm_neox_rope_d128_r64_warp(
-                v0, v1, v2, v3, k_norm_w,
-                cos_sin_cache + static_cast<int64_t>(pos - 3) * 64, lane,
-                rms_eps);
-            const half2 o01 = __floats2half2_rn(v0, v1);
-            const half2 o23 = __floats2half2_rn(v2, v3);
-            onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
-                                         page_size_idx, o01, o23, lane,
-                                         idx_codec);
-          }
-        }
-      }
-    }
-    if (out_state_slots != nullptr) {
-      const int32_t dst_slot = __ldg(out_state_slots + tok);
-      if (dst_slot >= 0) {
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 0) * 128 +
-            lane * 4) = cur0;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 1) * 128 +
-            lane * 4) = cur1;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 2) * 128 +
-            lane * 4) = cur2;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 3) * 128 +
-            lane * 4) = cur3;
-      }
-    }
-  }
-  if (out_state_slots == nullptr) {
-    *reinterpret_cast<uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 0) * 128 + lane * 4) =
-        cur0;
-    *reinterpret_cast<uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 1) * 128 + lane * 4) =
-        cur1;
-    *reinterpret_cast<uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 2) * 128 + lane * 4) =
-        cur2;
-    *reinterpret_cast<uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 3) * 128 + lane * 4) =
-        cur3;
+  // Small prefill with seq_len > 8: each warp takes every eighth token.
+  const uint2 norm_w = load_row4(k_norm_w, lane);
+  for (int32_t tok = seq_start + warp; tok < seq_end; tok += 8) {
+    index_token_step<kRotaryRows>(
+        k_raw, norm_w, cos_sin_cache, positions, block_table, out_state_slots,
+        raw_k_ring, k_idx_cache, seq, in_slot, seq_start, seq_end, tok,
+        qk_stride, page_size_idx, max_pages, lane, rms_eps, idx_codec, rope);
   }
 }
 
@@ -587,7 +689,7 @@ __device__ __forceinline__ uint8_t qsa_fp32_to_fp8_e4m3fn(float x) {
 // QSA pre-indexer (D=256, rotary_dim=64, idx_dim=128). Runs kv_blocks CTAs for
 // Q/K/V and (q_blocks + num_seqs) CTAs for QSA pre-indexer in parallel on
 // idle SMs, hiding 100% of qsa_pre_index latency (~60-140 us/rd!).
-template <OnecatKvCodec kCodec>
+template <OnecatKvCodec kCodec, bool kRotaryRows>
 __global__ __launch_bounds__(256, 4) void
 qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     __half* __restrict__ q, __half* __restrict__ k,
@@ -610,18 +712,15 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     int32_t num_q_heads, int32_t num_kv_heads, int32_t idx_heads,
     int32_t page_size_idx, int32_t max_pages, int32_t kv_blocks,
     int32_t q_blocks, float rms_eps, bool gemma_norm,
-    onecat::qsa_index::Codec idx_codec) {
+    onecat::qsa_index::Codec idx_codec, int3 mrope_section,
+    bool interleaved_mrope) {
   __shared__ union {
     struct {
       float buf[256];
       float warp[8];
       float warp_v[8];
     } kv;
-    struct {
-      __align__(16) uint2 old_k[4][32];
-      __align__(16) uint2 new_k[8][32];
-      int32_t pos[8];
-    } idx;
+    RingStep idx;
   } sm;
 
   const int32_t bx = static_cast<int32_t>(blockIdx.x);
@@ -826,159 +925,43 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     return;
   }
 
+  // The index turns by the same places as Q and K.
+  const RotaryRows rope{rope_positions,
+                        1,
+                        {mrope_section.x, mrope_section.y, mrope_section.z},
+                        interleaved_mrope};
   const int32_t ibx = bx - kv_blocks;
   if (ibx < q_blocks) {
     const int32_t row_head = ibx * 8 + warp;
     if (row_head >= num_tokens * idx_heads) return;
-    const int32_t tok = row_head / idx_heads;
-    const int32_t h = row_head - tok * idx_heads;
-    const int32_t pos = __ldg(positions + tok);
-    const int32_t safe_pos = (pos >= 0) ? pos : 0;
-    const __half* src =
-        qk_raw + (static_cast<int64_t>(tok) * (idx_heads + 1) + h) * 128 +
-        lane * 4;
-    const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(src));
-    const half2 q01 = *reinterpret_cast<const half2*>(&qraw.x);
-    const half2 q23 = *reinterpret_cast<const half2*>(&qraw.y);
-    float v0 = __low2float(q01), v1 = __high2float(q01);
-    float v2 = __low2float(q23), v3 = __high2float(q23);
-    rmsnorm_neox_rope_d128_r64_warp(
-        v0, v1, v2, v3, idx_q_norm_w,
-        cos_sin_cache + static_cast<int64_t>(safe_pos) * 64, lane, rms_eps);
-    const half2 o01 = __floats2half2_rn(v0, v1);
-    const half2 o23 = __floats2half2_rn(v2, v3);
-    uint2 out_v;
-    out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-    out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-    *reinterpret_cast<uint2*>(q_idx_out + static_cast<int64_t>(row_head) * 128 +
-                              lane * 4) = out_v;
+    write_index_q<kRotaryRows>(qk_raw, idx_q_norm_w, cos_sin_cache, positions,
+                               q_idx_out, row_head, idx_heads, lane, rms_eps,
+                               rope);
     return;
   }
 
   const int32_t seq = ibx - q_blocks;
   if (seq >= num_seqs) return;
   const int32_t in_slot = __ldg(state_slots + seq);
-  if (in_slot < 0) return;
   const int32_t seq_start = __ldg(query_start_loc + seq);
   const int32_t seq_end = __ldg(query_start_loc + seq + 1);
+  if (in_slot < 0) return;
   const int32_t seq_len = seq_end - seq_start;
   if (seq_len <= 0 || seq_len > 8) return;
 
-  const int32_t qk_stride = (idx_heads + 1) * 128;
-  const int32_t k_col_off = idx_heads * 128;
-
-  if (warp < 4) {
-    sm.idx.old_k[warp][lane] = __ldg(reinterpret_cast<const uint2*>(
-        raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + warp) * 128 +
-        lane * 4));
-  }
-  if (warp < seq_len) {
-    const int32_t tok = seq_start + warp;
-    const int32_t pos = __ldg(positions + tok);
-    if (lane == 0) sm.idx.pos[warp] = pos;
-    if (pos >= 0) {
-      sm.idx.new_k[warp][lane] = __ldg(reinterpret_cast<const uint2*>(
-          qk_raw + static_cast<int64_t>(tok) * qk_stride + k_col_off +
-          lane * 4));
-    }
-  }
-  __syncthreads();
-
-  if (warp < seq_len) {
-    int32_t src0 = -1, src1 = -1, src2 = -1, src3 = -1;
-    for (int32_t s = 0; s <= warp; ++s) {
-      const int32_t ps = sm.idx.pos[s];
-      if (ps >= 0) {
-        const int32_t m = ps & 3;
-        if (m == 0)
-          src0 = s;
-        else if (m == 1)
-          src1 = s;
-        else if (m == 2)
-          src2 = s;
-        else
-          src3 = s;
-      }
-    }
-    const uint2 cur0 = (src0 >= 0) ? sm.idx.new_k[src0][lane] : sm.idx.old_k[0][lane];
-    const uint2 cur1 = (src1 >= 0) ? sm.idx.new_k[src1][lane] : sm.idx.old_k[1][lane];
-    const uint2 cur2 = (src2 >= 0) ? sm.idx.new_k[src2][lane] : sm.idx.old_k[2][lane];
-    const uint2 cur3 = (src3 >= 0) ? sm.idx.new_k[src3][lane] : sm.idx.old_k[3][lane];
-
-    const int32_t pos = sm.idx.pos[warp];
-    if (pos >= 3 && (pos & 3) == 3) {
-      const int32_t cblock = pos >> 2;
-      const int32_t logical_page = cblock / page_size_idx;
-      const int32_t page_off = cblock - logical_page * page_size_idx;
-      if (logical_page >= 0 && logical_page < max_pages) {
-        const int32_t phys_block = __ldg(
-            block_table + static_cast<int64_t>(seq) * max_pages + logical_page);
-        if (phys_block >= 0) {
-          const half2 a01 = *reinterpret_cast<const half2*>(&cur0.x);
-          const half2 a23 = *reinterpret_cast<const half2*>(&cur0.y);
-          const half2 b01 = *reinterpret_cast<const half2*>(&cur1.x);
-          const half2 b23 = *reinterpret_cast<const half2*>(&cur1.y);
-          const half2 c01 = *reinterpret_cast<const half2*>(&cur2.x);
-          const half2 c23 = *reinterpret_cast<const half2*>(&cur2.y);
-          const half2 d01 = *reinterpret_cast<const half2*>(&cur3.x);
-          const half2 d23 = *reinterpret_cast<const half2*>(&cur3.y);
-          float v0 = (__low2float(a01) + __low2float(b01) + __low2float(c01) +
-                      __low2float(d01)) *
-                     0.25f;
-          float v1 = (__high2float(a01) + __high2float(b01) + __high2float(c01) +
-                      __high2float(d01)) *
-                     0.25f;
-          float v2 = (__low2float(a23) + __low2float(b23) + __low2float(c23) +
-                      __low2float(d23)) *
-                     0.25f;
-          float v3 = (__high2float(a23) + __high2float(b23) + __high2float(c23) +
-                      __high2float(d23)) *
-                     0.25f;
-          rmsnorm_neox_rope_d128_r64_warp(
-              v0, v1, v2, v3, idx_k_norm_w,
-              cos_sin_cache + static_cast<int64_t>(pos - 3) * 64, lane, rms_eps);
-          const half2 o01 = __floats2half2_rn(v0, v1);
-          const half2 o23 = __floats2half2_rn(v2, v3);
-          onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
-                                       page_size_idx, o01, o23, lane,
-                                       idx_codec);
-        }
-      }
-    }
-
-    if (out_state_slots != nullptr) {
-      const int32_t dst_slot = __ldg(out_state_slots + seq_start + warp);
-      if (dst_slot >= 0) {
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 0) * 128 +
-            lane * 4) = cur0;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 1) * 128 +
-            lane * 4) = cur1;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 2) * 128 +
-            lane * 4) = cur2;
-        *reinterpret_cast<uint2*>(
-            raw_k_ring + (static_cast<int64_t>(dst_slot) * 4 + 3) * 128 +
-            lane * 4) = cur3;
-      }
-    } else if (warp == seq_len - 1) {
-      *reinterpret_cast<uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 0) * 128 +
-          lane * 4) = cur0;
-      *reinterpret_cast<uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 1) * 128 +
-          lane * 4) = cur1;
-      *reinterpret_cast<uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 2) * 128 +
-          lane * 4) = cur2;
-      *reinterpret_cast<uint2*>(
-          raw_k_ring + (static_cast<int64_t>(in_slot) * 4 + 3) * 128 +
-          lane * 4) = cur3;
-    }
-  }
+  index_ring_step<kRotaryRows>(
+      sm.idx, qk_raw + idx_heads * 128, idx_k_norm_w, cos_sin_cache, positions,
+      block_table, out_state_slots, raw_k_ring, k_idx_cache, seq, in_slot,
+      seq_start, seq_end, (idx_heads + 1) * 128, page_size_idx, max_pages, warp,
+      lane, rms_eps, idx_codec, rope);
 }
 
+// How both index entry points accept the split of the 32 rotary frequencies
+// over [T, H, W].
+bool splits_rotary_frequencies(const int32_t (&section)[3]) {
+  return section[0] >= 0 && section[1] >= 0 && section[2] >= 0 &&
+         section[0] + section[1] + section[2] == 32;
+}
 
 }  // namespace
 
@@ -1041,66 +1024,101 @@ OnecatStatus onecat_attn_qsa_pre_index_fp16(const OnecatQsaPreIndexDesc* desc,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
-  if (num_tokens <= 64 && write_ring) {
-    const int32_t q_blocks =
-        compute_q ? ((num_tokens * idx_heads + 7) / 8) : 0;
-    const int32_t r_blocks = num_seqs;
-    const unsigned int total_blocks =
-        static_cast<unsigned int>(q_blocks + r_blocks);
-    qsa_pre_index_decode_fused_d128_r64_kernel<<<total_blocks, 256, 0,
-                                                 cu_stream>>>(
+  RotaryRows rope{};
+  const bool rotary_rows = desc->mrope_positions != nullptr ||
+                           (desc->rope_positions != nullptr &&
+                            desc->rope_positions != desc->positions);
+  if (rotary_rows && !splits_rotary_frequencies(desc->mrope_section)) {
+    onecat::detail::set_last_error(
+        "onecat_attn_qsa_pre_index_fp16: mrope_section must be non-negative "
+        "and sum to rotary_dim/2");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->mrope_positions != nullptr) {
+    rope = {desc->mrope_positions,
+            3,
+            {desc->mrope_section[0], desc->mrope_section[1],
+             desc->mrope_section[2]},
+            desc->interleaved_mrope};
+  } else if (rotary_rows) {
+    // A group of an earlier step may hold three different positions.
+    rope = {desc->rope_positions,
+            1,
+            {desc->mrope_section[0], desc->mrope_section[1],
+             desc->mrope_section[2]},
+            desc->interleaved_mrope};
+  }
+  auto launch = [&](auto rotary_tag) -> OnecatStatus {
+    constexpr bool kRotaryRows = decltype(rotary_tag)::value;
+
+    if (num_tokens <= 64 && write_ring) {
+      const int32_t q_blocks =
+          compute_q ? ((num_tokens * idx_heads + 7) / 8) : 0;
+      const int32_t r_blocks = num_seqs;
+      const unsigned int total_blocks =
+          static_cast<unsigned int>(q_blocks + r_blocks);
+      qsa_pre_index_decode_fused_d128_r64_kernel<kRotaryRows>
+          <<<total_blocks, 256, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->qk_raw),
+          static_cast<const __half*>(desc->q_norm_w),
+          static_cast<const __half*>(desc->k_norm_w),
+          static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+          desc->query_start_loc, desc->block_table, desc->state_slots,
+          desc->out_state_slots, static_cast<__half*>(desc->raw_k_ring),
+          desc->k_idx_cache, static_cast<__half*>(desc->q_idx_out), num_seqs,
+          num_tokens, idx_heads, page_size_idx, max_pages, q_blocks, rms_eps,
+          idx_codec, rope);
+      return onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(fused)");
+    }
+
+    if (compute_q) {
+      const int32_t total_qh = num_tokens * idx_heads;
+      const unsigned int q_blocks = static_cast<unsigned int>((total_qh + 3) / 4);
+      qsa_pre_index_q_d128_r64_kernel<kRotaryRows>
+          <<<q_blocks, 128, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->qk_raw),
+          static_cast<const __half*>(desc->q_norm_w),
+          static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+          static_cast<__half*>(desc->q_idx_out), num_tokens, idx_heads, rms_eps,
+          rope);
+      OnecatStatus st = onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(q)");
+      if (st != ONECAT_OK) {
+        return st;
+      }
+    }
+
+    const unsigned int k_blocks = static_cast<unsigned int>((num_tokens + 3) / 4);
+    qsa_pre_index_k_compress_d128_r64_kernel<kRotaryRows>
+        <<<k_blocks, 128, 0, cu_stream>>>(
         static_cast<const __half*>(desc->qk_raw),
-        static_cast<const __half*>(desc->q_norm_w),
         static_cast<const __half*>(desc->k_norm_w),
         static_cast<const float*>(desc->cos_sin_cache), desc->positions,
         desc->query_start_loc, desc->block_table, desc->state_slots,
-        desc->out_state_slots, static_cast<__half*>(desc->raw_k_ring),
-        desc->k_idx_cache, static_cast<__half*>(desc->q_idx_out), num_seqs,
-        num_tokens, idx_heads, page_size_idx, max_pages, q_blocks, rms_eps,
-        idx_codec);
-    return onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(fused)");
-  }
-
-  if (compute_q) {
-    const int32_t total_qh = num_tokens * idx_heads;
-    const unsigned int q_blocks = static_cast<unsigned int>((total_qh + 3) / 4);
-    qsa_pre_index_q_d128_r64_kernel<<<q_blocks, 128, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->qk_raw),
-        static_cast<const __half*>(desc->q_norm_w),
-        static_cast<const float*>(desc->cos_sin_cache), desc->positions,
-        static_cast<__half*>(desc->q_idx_out), num_tokens, idx_heads, rms_eps);
-    OnecatStatus st = onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(q)");
-    if (st != ONECAT_OK) {
-      return st;
+        static_cast<const __half*>(desc->raw_k_ring), desc->k_idx_cache, num_seqs,
+        num_tokens, idx_heads, page_size_idx, max_pages, rms_eps, idx_codec,
+        rope);
+    OnecatStatus st2 = onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(k_compress)");
+    if (st2 != ONECAT_OK) {
+      return st2;
     }
-  }
 
-  const unsigned int k_blocks = static_cast<unsigned int>((num_tokens + 3) / 4);
-  qsa_pre_index_k_compress_d128_r64_kernel<<<k_blocks, 128, 0, cu_stream>>>(
-      static_cast<const __half*>(desc->qk_raw),
-      static_cast<const __half*>(desc->k_norm_w),
-      static_cast<const float*>(desc->cos_sin_cache), desc->positions,
-      desc->query_start_loc, desc->block_table, desc->state_slots,
-      static_cast<const __half*>(desc->raw_k_ring), desc->k_idx_cache, num_seqs,
-      num_tokens, idx_heads, page_size_idx, max_pages, rms_eps, idx_codec);
-  OnecatStatus st2 = onecat::detail::check_cuda(
-      cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(k_compress)");
-  if (st2 != ONECAT_OK) {
-    return st2;
-  }
-
-  if (write_ring) {
-    const unsigned int r_blocks = static_cast<unsigned int>((num_seqs + 3) / 4);
-    qsa_pre_index_k_ring_update_kernel<<<r_blocks, 128, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->qk_raw), desc->positions,
-        desc->query_start_loc, desc->state_slots, desc->out_state_slots,
-        static_cast<__half*>(desc->raw_k_ring), num_seqs, idx_heads);
-    return onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(ring_update)");
-  }
-  return ONECAT_OK;
+    if (write_ring) {
+      const unsigned int r_blocks = static_cast<unsigned int>((num_seqs + 3) / 4);
+      qsa_pre_index_k_ring_update_kernel<kRotaryRows>
+          <<<r_blocks, 128, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->qk_raw), desc->positions,
+          desc->query_start_loc, desc->state_slots, desc->out_state_slots,
+          static_cast<__half*>(desc->raw_k_ring), num_seqs, idx_heads, rope);
+      return onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(ring_update)");
+    }
+    return ONECAT_OK;
+  };
+  return rope.rows != nullptr ? launch(std::true_type{})
+                              : launch(std::false_type{});
 }
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
@@ -1157,9 +1175,19 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
   const int32_t q_blocks =
       desc->compute_q ? ((num_tokens * desc->idx_heads + 7) / 8) : 0;
   const int32_t total_blocks = kv_blocks + q_blocks + num_seqs;
-  auto launch = [&](auto codec_tag) {
+  const bool rotary_rows = desc->rope_positions != nullptr &&
+                           desc->rope_positions != desc->positions;
+  if (rotary_rows && !splits_rotary_frequencies(desc->mrope_section)) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant: mrope_section "
+        "must be non-negative and sum to 32");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  auto launch_rows = [&](auto codec_tag, auto rotary_tag) {
     constexpr OnecatKvCodec kCodec = decltype(codec_tag)::value;
-    qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel<kCodec><<<
+    constexpr bool kRotaryRows = decltype(rotary_tag)::value;
+    qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel<kCodec,
+                                                            kRotaryRows><<<
         static_cast<unsigned int>(total_blocks), 256u, 0, cu_stream>>>(
         static_cast<__half*>(desc->q), static_cast<__half*>(desc->k),
         static_cast<const __half*>(desc->v),
@@ -1178,7 +1206,17 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
         static_cast<__half*>(desc->q_idx_out), num_seqs, num_tokens,
         desc->num_q_heads, desc->num_kv_heads, desc->idx_heads,
         desc->page_size_idx, desc->max_pages, kv_blocks, q_blocks,
-        desc->rms_eps, desc->gemma_norm, idx_codec);
+        desc->rms_eps, desc->gemma_norm, idx_codec,
+        make_int3(desc->mrope_section[0], desc->mrope_section[1],
+                  desc->mrope_section[2]),
+        desc->interleaved_mrope);
+  };
+  auto launch = [&](auto codec_tag) {
+    if (rotary_rows) {
+      launch_rows(codec_tag, std::true_type{});
+    } else {
+      launch_rows(codec_tag, std::false_type{});
+    }
   };
   if (kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_INT8_PER_TOKEN_HEAD>{});

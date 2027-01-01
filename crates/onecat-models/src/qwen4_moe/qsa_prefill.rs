@@ -37,38 +37,8 @@ impl Qwen4ExecView<'_> {
                 sh.kv_arena.kv_codec_kind.as_str()
             );
         }
-        if self.has_active_mrope {
-            let mrope_desc = OnecatQkNormMropeKvDesc {
-                q: sc.d_qkv.as_mut_ptr(),
-                k: sc.d_k.as_mut_ptr(),
-                v: sc.d_v.as_ptr(),
-                q_norm_w: attn.q_norm_w.as_ptr(),
-                k_norm_w: attn.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                mrope_positions: self.mrope_positions_ptr.as_typed_ptr::<i32>(),
-                slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
-                k_scales: ks.as_mut_ptr(),
-                v_scales: vs.as_mut_ptr(),
-                rope_theta: f64::from(sh.rope_theta),
-                mrope_section: sh.mrope_section,
-                num_tokens,
-                num_q_heads: sh.local_q_heads,
-                num_kv_heads: sh.local_kv_heads,
-                head_dim: sh.head_dim,
-                rotary_dim: sh.rotary_dim,
-                qkv_stride: 0,
-                kv_block_size: sh.kv_arena.block_size,
-                eps: sh.rms_eps,
-                kv_codec: sh.kv_arena.kv_codec,
-                gemma_norm: sh.gemma_rms_norm,
-                neox_style: true,
-                interleaved_mrope: sh.mrope_interleaved,
-            };
-            ops_attn::qk_norm_mrope_kv_write(&mrope_desc, stream)
-        } else {
-            let qk_desc = OnecatQkNormRopeKvDesc {
+        self.qk_norm_kv_write_step(
+            &OnecatQkNormRopeKvDesc {
                 q: sc.d_qkv.as_mut_ptr(),
                 k: sc.d_k.as_mut_ptr(),
                 v: sc.d_v.as_ptr(),
@@ -91,9 +61,54 @@ impl Qwen4ExecView<'_> {
                 gemma_norm: sh.gemma_rms_norm,
                 neox_style: true,
                 kv_codec: sh.kv_arena.kv_codec,
-            };
-            ops_attn::qk_norm_rope_kv_write(&qk_desc, stream)
+            },
+            stream,
+        )
+    }
+
+    /// Q/K norm, rotation and K/V write of a step's tokens as `desc` says, for
+    /// the target and the draft. Prompt steps with a picture carry [T, H, W]
+    /// positions, which take the place of `desc.positions`.
+    pub(super) fn qk_norm_kv_write_step(
+        &self,
+        desc: &OnecatQkNormRopeKvDesc,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if !self.has_active_mrope {
+            return ops_attn::qk_norm_rope_kv_write(desc, stream);
         }
+        let sh = self.shared;
+        ops_attn::qk_norm_mrope_kv_write(
+            &OnecatQkNormMropeKvDesc {
+                q: desc.q,
+                k: desc.k,
+                v: desc.v,
+                q_norm_w: desc.q_norm_w,
+                k_norm_w: desc.k_norm_w,
+                cos_sin_cache: desc.cos_sin_cache,
+                mrope_positions: self.mrope_positions_ptr.as_typed_ptr::<i32>(),
+                slot_mapping: desc.slot_mapping,
+                k_cache: desc.k_cache,
+                v_cache: desc.v_cache,
+                k_scales: desc.k_scales,
+                v_scales: desc.v_scales,
+                rope_theta: f64::from(sh.rope_theta),
+                mrope_section: sh.mrope_section,
+                num_tokens: desc.num_tokens,
+                num_q_heads: desc.num_q_heads,
+                num_kv_heads: desc.num_kv_heads,
+                head_dim: desc.head_dim,
+                rotary_dim: desc.rotary_dim,
+                qkv_stride: 0,
+                kv_block_size: desc.block_size,
+                eps: desc.rms_eps,
+                kv_codec: desc.kv_codec,
+                gemma_norm: desc.gemma_norm,
+                neox_style: desc.neox_style,
+                interleaved_mrope: sh.mrope_interleaved,
+            },
+            stream,
+        )
     }
 
     /// Runtime-gated decode QSA indexer scorer + top-K selector with:
