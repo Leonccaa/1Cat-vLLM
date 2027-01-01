@@ -83,7 +83,9 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
         KvCodecKind::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
         KvCodecKind::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
         KvCodecKind::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
-        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_FP16,
+        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::K8V4 => {
+            OnecatKvCodec::ONECAT_KV_FP16
+        }
     }
 }
 

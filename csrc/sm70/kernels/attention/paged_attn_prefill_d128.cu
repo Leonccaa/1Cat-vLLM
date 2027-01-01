@@ -85,8 +85,8 @@ static_assert(kSmemBytes <= 98304u, "SM70 allows 96 KiB of SMEM");
 template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
     const __half* __restrict__ q, const void* __restrict__ k_cache,
-    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const void* __restrict__ v_cache, const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_start_loc, float* __restrict__ o_partial,
     float* __restrict__ m_partial, float* __restrict__ l_partial,
@@ -96,9 +96,17 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
     int32_t row0, int32_t part_rows, float scale_log2,
     bool is_causal) {
   constexpr bool kFp16 = (kCodec == ONECAT_KV_FP16);
+  constexpr bool kK8v4 = (kCodec == ONECAT_KV_K8V4);
+  constexpr bool kPreScaled = (kFp16 || kK8v4);
   constexpr float kScMul = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 64.0f : 256.0f;
-  using KVStorageT = typename std::conditional<kFp16, __half, uint8_t>::type;
-  using KVLoadT = typename std::conditional<kFp16, uint4, uint2>::type;
+  using KStorageT = typename std::conditional<
+      kFp16, __half,
+      typename std::conditional<kK8v4, int8_t, uint8_t>::type>::type;
+  using VStorageT = typename std::conditional<kFp16, __half, uint8_t>::type;
+  using KLoadT = typename std::conditional<kFp16, uint4, uint2>::type;
+  using VLoadT = typename std::conditional<
+      kFp16, uint4,
+      typename std::conditional<kK8v4, uint32_t, uint2>::type>::type;
   constexpr int32_t kNB = kKeys / 32, kPS = 40, kQS = kD + 8, kGroupRows = 64, kLdRows = 6;
 
   extern __shared__ __align__(16) unsigned char raw_smem[];
@@ -188,8 +196,8 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
     w_lo = max(w_lo, __shfl_xor_sync(0xFFFFFFFFu, w_lo, off));
     w_hi = min(w_hi, __shfl_xor_sync(0xFFFFFFFFu, w_hi, off));
   }
-  // Scaled codecs carry the softmax scale in the K scale.
-  const float sl = kFp16 ? scale_log2 : 1.0f;
+  // Per-token scaled codecs carry softmax scale in K scale; FP16/K8V4 are pre-scaled in SMEM.
+  const float sl = kPreScaled ? scale_log2 : 1.0f;
 
   FlashOAccum<128> o_acc0, o_acc1;
   o_acc0.zero();
@@ -206,24 +214,42 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
   const bool st_swap0 = (m0 & 1) != 0;
   const int32_t bmask = (1 << bsh) - 1;
 
-  KVLoadT k_reg[kLdRows];
-  KVLoadT v_reg[kLdRows];
+  KLoadT k_reg[kLdRows];
+  VLoadT v_reg[kLdRows];
+  __half ks_k8v4[kK8v4 ? kLdRows : 1];
+  uint8_t vs_k8v4[kK8v4 ? kLdRows : 1];
   float ks_reg = 0.0f, vs_reg = 0.0f;
   auto slot_of = [&](int32_t kv_pos) -> int32_t {
     const int32_t lb = kv_pos >> bsh;
     const int32_t pb = lb < max_blocks_per_seq ? __ldg(block_table + lb) : -1;
     return pb < 0 ? -1 : ((pb << bsh) + (kv_pos & bmask)) * num_kv_heads + kv_head;
   };
-  auto ld = [&](const void* cache, int32_t slot) -> KVLoadT {
-    return __ldcg(reinterpret_cast<const KVLoadT*>(static_cast<const KVStorageT*>(cache) +
-                                                   static_cast<int64_t>(slot) * kD + lc8 * 8));
+  auto ld_k = [&](int32_t slot) -> KLoadT {
+    return __ldcg(reinterpret_cast<const KLoadT*>(
+        static_cast<const KStorageT*>(k_cache) +
+        static_cast<int64_t>(slot) * kD + lc8 * 8));
+  };
+  auto ld_v = [&](int32_t slot) -> VLoadT {
+    if constexpr (kK8v4) {
+      return __ldcg(reinterpret_cast<const uint32_t*>(
+          static_cast<const uint8_t*>(v_cache) +
+          static_cast<int64_t>(slot) * (kD >> 1) + lc8 * 4));
+    } else {
+      return __ldcg(reinterpret_cast<const VLoadT*>(
+          static_cast<const VStorageT*>(v_cache) +
+          static_cast<int64_t>(slot) * kD + lc8 * 8));
+    }
   };
   auto prefetch = [&](int32_t kv_tile, int32_t buf) {
-    if constexpr (!kFp16) {
+    if constexpr (!kPreScaled) {
       if (tid < kKeys) {
         const int32_t sh = kv_tile + tid < kv_hi ? slot_of(kv_tile + tid) : -1;
-        ks_reg = sh >= 0 ? __ldcg(k_scales + sh) * kScMul * scale_log2 : 0.0f;
-        vs_reg = sh >= 0 ? __ldcg(v_scales + sh) * kScMul : 0.0f;
+        ks_reg = sh >= 0
+                     ? __ldcg(static_cast<const float*>(k_scales) + sh) * kScMul * scale_log2
+                     : 0.0f;
+        vs_reg = sh >= 0
+                     ? __ldcg(static_cast<const float*>(v_scales) + sh) * kScMul
+                     : 0.0f;
       }
     }
     if (bsh >= 4 && kv_tile + kKeys <= kv_hi) {
@@ -237,8 +263,15 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
       if (low >= 0) {
 #pragma unroll
         for (int32_t j = 0; j < kLdRows; ++j) {
-          k_reg[j] = ld(k_cache, slot[j] + lrow0 * num_kv_heads);
-          v_reg[j] = ld(v_cache, slot[j] + lrow0 * num_kv_heads);
+          const int32_t s_row = slot[j] + lrow0 * num_kv_heads;
+          k_reg[j] = ld_k(s_row);
+          v_reg[j] = ld_v(s_row);
+          if constexpr (kK8v4) {
+            ks_k8v4[j] = __ldg(static_cast<const __half*>(k_scales) +
+                               static_cast<int64_t>(s_row) * (kD >> 6) + (lc8 >> 3));
+            vs_k8v4[j] = __ldg(static_cast<const uint8_t*>(v_scales) +
+                               static_cast<int64_t>(s_row) * (kD >> 4) + (lc8 >> 1));
+          }
         }
         return;
       }
@@ -248,11 +281,21 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
       const int32_t r = lrow0 + 16 * j;
       const int32_t slot = kv_tile + r < kv_hi ? slot_of(kv_tile + r) : -1;
       if (slot >= 0) {
-        k_reg[j] = ld(k_cache, slot);
-        v_reg[j] = ld(v_cache, slot);
+        k_reg[j] = ld_k(slot);
+        v_reg[j] = ld_v(slot);
+        if constexpr (kK8v4) {
+          ks_k8v4[j] = __ldg(static_cast<const __half*>(k_scales) +
+                             static_cast<int64_t>(slot) * (kD >> 6) + (lc8 >> 3));
+          vs_k8v4[j] = __ldg(static_cast<const uint8_t*>(v_scales) +
+                             static_cast<int64_t>(slot) * (kD >> 4) + (lc8 >> 1));
+        }
       } else {
-        k_reg[j] = KVLoadT{};
-        v_reg[j] = KVLoadT{};
+        k_reg[j] = KLoadT{};
+        v_reg[j] = VLoadT{};
+        if constexpr (kK8v4) {
+          ks_k8v4[j] = __ushort_as_half(0u);
+          vs_k8v4[j] = 0u;
+        }
       }
       if (lc8 == 0) {
         s_valid[buf * kKeys + r] = slot >= 0 ? 1u : 0u;
@@ -260,9 +303,33 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
       }
     }
   };
-  auto to_half8 = [](KVLoadT raw) -> uint4 {
+  auto decode_k = [](KLoadT raw, __half ks) -> uint4 {
     if constexpr (kFp16) {
       return raw;
+    } else if constexpr (kK8v4) {
+      uint4 out;
+      const __half2 sc2 = __half2half2(ks);
+      onecat::k8v4::k8v4_decode_i8x4_h2(raw.x, sc2, out.x, out.y);
+      onecat::k8v4::k8v4_decode_i8x4_h2(raw.y, sc2, out.z, out.w);
+      return out;
+    } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+      return unpack_int8x8_div64(raw);
+    } else {
+      return make_uint4(e4m3x2_to_half2_div256(raw.x, 0x4140u),
+                        e4m3x2_to_half2_div256(raw.x, 0x4342u),
+                        e4m3x2_to_half2_div256(raw.y, 0x4140u),
+                        e4m3x2_to_half2_div256(raw.y, 0x4342u));
+    }
+  };
+  auto decode_v = [](VLoadT raw, uint8_t vs) -> uint4 {
+    if constexpr (kFp16) {
+      return raw;
+    } else if constexpr (kK8v4) {
+      uint2 lo, hi;
+      const __half2 sc2 =
+          __half2half2(onecat::k8v4::k8v4_fp8_e4m3fn_to_half(vs));
+      onecat::k8v4::k8v4_decode_e2m1x8_h2(raw, sc2, lo, hi);
+      return make_uint4(lo.x, lo.y, hi.x, hi.y);
     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
       return unpack_int8x8_div64(raw);
     } else {
@@ -294,8 +361,8 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
 #pragma unroll
     for (int32_t j = 0; j < kLdRows; ++j) {
       const int32_t so = (lrow0 + 16 * j) * kD + ((j & 1) ? st_col1 : st_col0);
-      uint4 kv = to_half8(k_reg[j]);
-      uint4 vv = to_half8(v_reg[j]);
+      uint4 kv = decode_k(k_reg[j], ks_k8v4[kK8v4 ? j : 0]);
+      uint4 vv = decode_v(v_reg[j], vs_k8v4[kK8v4 ? j : 0]);
       if (st_swap0) {
         kv = make_uint4(kv.z, kv.w, kv.x, kv.y);
         vv = make_uint4(vv.z, vv.w, vv.x, vv.y);
@@ -303,7 +370,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
       *reinterpret_cast<uint4*>(s_k + so) = kv;
       *reinterpret_cast<uint4*>(s_v + so) = vv;
     }
-    if constexpr (!kFp16) {
+    if constexpr (!kPreScaled) {
       if (tid < kKeys) {
         s_ksc[tid] = ks_reg;
         s_vsc[tid] = vs_reg;
@@ -333,7 +400,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
         s[1][b].mma_rc(qa1.x, qa1.y, kb.x, kb.y);
       }
     }
-    if constexpr (!kFp16) {
+    if constexpr (!kPreScaled) {
 #pragma unroll
       for (int32_t b = 0; b < kNB; ++b) {
         const float2 a = *reinterpret_cast<const float2*>(s_ksc + b * 32 + c0);
@@ -413,7 +480,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
 #pragma unroll
       for (int32_t b = 0; b < kNB; ++b) {
         float2 va = make_float2(1.0f, 1.0f), vc = va;
-        if constexpr (!kFp16) {
+        if constexpr (!kPreScaled) {
           va = *reinterpret_cast<const float2*>(s_vsc + b * 32 + c0);
           vc = *reinterpret_cast<const float2*>(s_vsc + b * 32 + c0 + 4);
         }
@@ -430,7 +497,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
             p[j] = on ? fast_exp2(fmaf(v[j], sl, -m_now[ri])) : 0.0f;
           }
           l_run[ri] += (p[0] + p[1]) + (p[2] + p[3]);
-          if constexpr (kFp16) {
+          if constexpr (kPreScaled) {
             *reinterpret_cast<half2*>(p_row + c0) = __floats2half2_rn(p[0], p[1]);
             *reinterpret_cast<half2*>(p_row + c0 + 4) = __floats2half2_rn(p[2], p[3]);
           } else {
@@ -684,8 +751,7 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
       const dim3 grid(static_cast<unsigned int>(tiles), static_cast<unsigned int>(sk));
       fa2_prefill_d128_kernel<kCodec><<<grid, 256, kSmemBytes, cu_stream>>>(
           static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
-          static_cast<const float*>(desc->k_scales),
-          static_cast<const float*>(desc->v_scales), desc->block_table,
+          desc->k_scales, desc->v_scales, desc->block_table,
           desc->seq_lens, desc->query_start_loc, o, m, l,
           static_cast<__half*>(desc->output), m_rows, gqa, kvh, desc->num_q_heads,
           desc->num_kv_heads, desc->max_blocks_per_seq, bsh, desc->sliding_window, sk,
@@ -718,6 +784,8 @@ OnecatStatus try_launch_paged_prefill_d128(const OnecatPagedAttnDesc* desc, int 
       return try_launch<ONECAT_KV_INT8_PER_TOKEN_HEAD>(desc, cur_dev, cu_stream, handled);
     case ONECAT_KV_FP8_E4M3:
       return try_launch<ONECAT_KV_FP8_E4M3>(desc, cur_dev, cu_stream, handled);
+    case ONECAT_KV_K8V4:
+      return try_launch<ONECAT_KV_K8V4>(desc, cur_dev, cu_stream, handled);
     default:
       return ONECAT_OK;
   }

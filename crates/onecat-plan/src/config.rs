@@ -15,6 +15,7 @@ pub enum KvCodecKind {
     Fp8E4m3,
     Nvfp4Planar,
     Tq4Nc,
+    K8V4,
 }
 
 impl KvCodecKind {
@@ -25,22 +26,26 @@ impl KvCodecKind {
             Self::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
             Self::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR,
             Self::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
+            Self::K8V4 => OnecatKvCodec::ONECAT_KV_K8V4,
         }
     }
 
-    pub fn bytes_per_elem_x2(self) -> usize {
+    pub const fn bytes_per_elem_x2(self) -> usize {
         // Numerator over 2 (so FP16 = 4/2 = 2B, INT8/FP8 = 2/2 = 1B, NVFP4/TQ4 = 1/2 = 0.5B).
+        // K8V4 is asymmetric (K=1B + V=0.5B avg 1.5B = 3/2) — rough estimates only;
+        // exact allocators/budgets MUST use the per-plane methods below.
         match self {
             Self::Fp16 => 4,
             Self::Int8PerTokenHead | Self::Fp8E4m3 => 2,
             Self::Nvfp4Planar | Self::Tq4Nc => 1,
+            Self::K8V4 => 3,
         }
     }
 
-    pub fn has_scales(self) -> bool {
+    pub const fn has_scales(self) -> bool {
         matches!(
             self,
-            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar | Self::Tq4Nc
+            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar | Self::Tq4Nc | Self::K8V4
         )
     }
 
@@ -51,6 +56,7 @@ impl KvCodecKind {
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Nvfp4Planar => "nvfp4_planar",
             Self::Tq4Nc => "tq4_nc",
+            Self::K8V4 => "k8v4",
         }
     }
 
@@ -61,11 +67,98 @@ impl KvCodecKind {
             "fp8" | "fp8_e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
             "nvfp4" | "nvfp4_planar" | "fp4" => Ok(Self::Nvfp4Planar),
             "tq4" | "tq4_nc" | "turboquant_4bit_nc" => Ok(Self::Tq4Nc),
+            "k8v4" | "k8_v4" | "int8_nvfp4" => Ok(Self::K8V4),
             other => {
                 anyhow::bail!(
-                    "unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4, tq4_nc)"
+                    "unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4, tq4_nc, k8v4)"
                 )
             }
+        }
+    }
+
+    /// K data bytes per block: INT8 (1 B/elem) for `K8V4`, else symmetric payload.
+    pub const fn k_data_bytes_per_block(
+        self,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+    ) -> usize {
+        let rows = block_size * local_kv_heads;
+        if matches!(self, Self::K8V4) {
+            rows * head_dim
+        } else {
+            (rows * head_dim * self.bytes_per_elem_x2()) / 2
+        }
+    }
+
+    /// V data bytes per block: NVFP4 E2M1 (0.5 B/elem) for `K8V4`, else symmetric payload.
+    pub const fn v_data_bytes_per_block(
+        self,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+    ) -> usize {
+        let rows = block_size * local_kv_heads;
+        if matches!(self, Self::K8V4) {
+            (rows * head_dim) / 2
+        } else {
+            (rows * head_dim * self.bytes_per_elem_x2()) / 2
+        }
+    }
+
+    /// K scale bytes per block: FP16 per group-64 dims for `K8V4`, else FP32 per row if scaled.
+    pub const fn k_scale_bytes_per_block(
+        self,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+    ) -> usize {
+        let rows = block_size * local_kv_heads;
+        if matches!(self, Self::K8V4) {
+            rows * (head_dim / 64) * 2
+        } else if self.has_scales() {
+            rows * 4
+        } else {
+            0
+        }
+    }
+
+    /// V scale bytes per block: FP8 E4M3FN per group-16 dims for `K8V4`, else FP32 per row if scaled.
+    pub const fn v_scale_bytes_per_block(
+        self,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+    ) -> usize {
+        let rows = block_size * local_kv_heads;
+        if matches!(self, Self::K8V4) {
+            rows * (head_dim / 16)
+        } else if self.has_scales() {
+            rows * 4
+        } else {
+            0
+        }
+    }
+
+    /// Exact total bytes for one KV block (K data + V data + K scales + V scales).
+    pub const fn bytes_per_block(
+        self,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+    ) -> usize {
+        self.k_data_bytes_per_block(block_size, local_kv_heads, head_dim)
+            + self.v_data_bytes_per_block(block_size, local_kv_heads, head_dim)
+            + self.k_scale_bytes_per_block(block_size, local_kv_heads, head_dim)
+            + self.v_scale_bytes_per_block(block_size, local_kv_heads, head_dim)
+    }
+
+    /// Codec for auxiliary SWA rings / drafters: `K8V4` stays global-only; aux stays FP16.
+    pub const fn aux_swa_codec(self) -> Self {
+        if matches!(self, Self::K8V4) {
+            Self::Fp16
+        } else {
+            self
         }
     }
 }
@@ -247,6 +340,41 @@ mod tests {
             KvCodecKind::Nvfp4Planar.to_ffi(),
             OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR
         );
+        assert_eq!(KvCodecKind::K8V4.to_ffi(), OnecatKvCodec::ONECAT_KV_K8V4);
+    }
+
+    #[test]
+    fn k8v4_asymmetric_plane_geometry() {
+        for alias in ["k8v4", "k8_v4", "int8_nvfp4", "K8V4"] {
+            assert_eq!(KvCodecKind::parse_str(alias).unwrap(), KvCodecKind::K8V4);
+        }
+        assert_eq!(KvCodecKind::K8V4.as_str(), "k8v4");
+        assert!(KvCodecKind::K8V4.has_scales());
+        assert_eq!(KvCodecKind::K8V4.bytes_per_elem_x2(), 3);
+        assert_eq!(KvCodecKind::K8V4.aux_swa_codec(), KvCodecKind::Fp16);
+        assert_eq!(KvCodecKind::Fp16.aux_swa_codec(), KvCodecKind::Fp16);
+        assert_eq!(
+            KvCodecKind::Nvfp4Planar.aux_swa_codec(),
+            KvCodecKind::Nvfp4Planar
+        );
+        // head_dim=128: 128+64+4+8 = 204 B/token/kv_head; 3264 B/block @ B=16,Hkv=1.
+        assert_eq!(KvCodecKind::K8V4.k_data_bytes_per_block(16, 1, 128), 2048);
+        assert_eq!(KvCodecKind::K8V4.v_data_bytes_per_block(16, 1, 128), 1024);
+        assert_eq!(KvCodecKind::K8V4.k_scale_bytes_per_block(16, 1, 128), 64);
+        assert_eq!(KvCodecKind::K8V4.v_scale_bytes_per_block(16, 1, 128), 128);
+        assert_eq!(KvCodecKind::K8V4.bytes_per_block(16, 1, 128), 3264);
+        assert_eq!(KvCodecKind::K8V4.bytes_per_block(16, 1, 128) / 16, 204);
+        // Symmetric codecs keep identical K/V planes.
+        assert_eq!(KvCodecKind::Fp16.bytes_per_block(16, 1, 128), 8192);
+        assert_eq!(
+            KvCodecKind::Int8PerTokenHead.k_data_bytes_per_block(16, 1, 128),
+            KvCodecKind::Int8PerTokenHead.v_data_bytes_per_block(16, 1, 128)
+        );
+        assert_eq!(KvCodecKind::Fp16.k_scale_bytes_per_block(16, 1, 128), 0);
+        // ~2.5x global capacity vs FP16 at same block geometry.
+        let ratio = KvCodecKind::Fp16.bytes_per_block(16, 1, 128) as f64
+            / KvCodecKind::K8V4.bytes_per_block(16, 1, 128) as f64;
+        assert!((2.5..=2.6).contains(&ratio), "ratio {ratio}");
     }
 
     #[test]

@@ -715,3 +715,80 @@ fn a_card_whose_free_vram_was_not_measured_is_refused() {
         .to_string();
     assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }
+
+#[test]
+fn k8v4_is_rejected_for_unsupported_families_and_bad_head_dims() {
+    let hw = full_mesh_v100s(2);
+    let k8v4_cfg = EngineConfig {
+        tp_size: 2,
+        max_context: 4096,
+        kv_codec: KvCodecKind::K8V4,
+        ..EngineConfig::default()
+    };
+
+    // Qwen35Dense (covers Llama/Qwen2/Qwen3.5 dense): must fail-fast.
+    let err = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &qwen25_fp16_cfg())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("muse_glimmer"), "unexpected err: {err}");
+
+    // Gemma4: must fail-fast.
+    let gemma4 = ModelConfig::from_json_value(&json!({
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "model_type": "gemma4",
+        "text_config": {
+            "vocab_size": 262144, "hidden_size": 3072, "intermediate_size": 12288,
+            "num_hidden_layers": 30, "num_attention_heads": 16,
+            "num_key_value_heads": 8, "head_dim": 256, "global_head_dim": 512
+        }
+    }))
+    .unwrap();
+    let err = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &gemma4)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("muse_glimmer"), "unexpected err: {err}");
+
+    // Inkling2: must fail-fast (swa_ring_ops assumes symmetric planes).
+    let inkling2 = ModelConfig::from_json_value(&json!({
+        "architectures": ["Inkling2ForCausalLM"],
+        "model_type": "inkling2",
+        "vocab_size": 131072, "hidden_size": 4096, "intermediate_size": 14336,
+        "num_hidden_layers": 32, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128
+    }))
+    .unwrap();
+    let err = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &inkling2)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("muse_glimmer"), "unexpected err: {err}");
+
+    // MuseGlimmer with head_dim % 64 != 0: must fail-fast instead of silently truncating.
+    let bad_dim_glimmer = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "vocab_size": 262144, "hidden_size": 3072, "intermediate_size": 8192,
+            "num_hidden_layers": 16, "num_attention_heads": 32,
+            "num_key_value_heads": 2, "head_dim": 96
+        }
+    }))
+    .unwrap();
+    let err = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &bad_dim_glimmer)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("head_dim % 64 == 0"), "unexpected err: {err}");
+
+    // MuseGlimmer with head_dim = 128: accepted.
+    let good_glimmer = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "vocab_size": 262144, "hidden_size": 5120, "intermediate_size": 16384,
+            "num_hidden_layers": 16, "num_attention_heads": 32,
+            "num_key_value_heads": 2, "head_dim": 128
+        }
+    }))
+    .unwrap();
+    let plan = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &good_glimmer).unwrap();
+    assert_eq!(plan.kv_codec, KvCodecKind::K8V4);
+}

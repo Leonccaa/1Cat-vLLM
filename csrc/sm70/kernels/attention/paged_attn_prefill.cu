@@ -14,8 +14,8 @@ __global__ __launch_bounds__(
     (kHeadDim <= 64) ? 2 : ((kHeadDim == 256) ? 3 : 1))
     void flash_v100_paged_prefill_kernel(
         const __half* __restrict__ q, const void* __restrict__ k_cache,
-        const void* __restrict__ v_cache, const float* __restrict__ k_scales,
-        const float* __restrict__ v_scales,
+        const void* __restrict__ v_cache, const void* __restrict__ k_scales,
+        const void* __restrict__ v_scales,
         const int32_t* __restrict__ block_table,
         const int32_t* __restrict__ seq_lens,
         const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
@@ -170,14 +170,20 @@ __global__ __launch_bounds__(
                    num_kv_heads +
                kv_head;
           if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
-            ks = __ldg(k_scales + sh) * 128.0f;
-            vs = __ldg(v_scales + sh) * 128.0f;
+            const auto* k_sc_f = static_cast<const float*>(k_scales);
+            const auto* v_sc_f = static_cast<const float*>(v_scales);
+            ks = __ldg(k_sc_f + sh) * 128.0f;
+            vs = __ldg(v_sc_f + sh) * 128.0f;
           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
-            ks = __ldg(k_scales + sh) * 256.0f;
-            vs = __ldg(v_scales + sh) * 256.0f;
+            const auto* k_sc_f = static_cast<const float*>(k_scales);
+            const auto* v_sc_f = static_cast<const float*>(v_scales);
+            ks = __ldg(k_sc_f + sh) * 256.0f;
+            vs = __ldg(v_sc_f + sh) * 256.0f;
           } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
-            ks = __ldg(k_scales + sh);
-            vs = __ldg(v_scales + sh);
+            const auto* k_sc_f = static_cast<const float*>(k_scales);
+            const auto* v_sc_f = static_cast<const float*>(v_scales);
+            ks = __ldg(k_sc_f + sh);
+            vs = __ldg(v_sc_f + sh);
           }
         }
       }
@@ -196,8 +202,8 @@ __global__ __launch_bounds__(
     const int32_t q_row_smem = warp * 8 + in_quad;
     const int32_t k_row_smem = ((lane >> 2) & 3) * 8 + in_quad;
 
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
-        &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid);
+    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false, false>(
+        &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid, k_scales);
     __syncthreads();
     if constexpr (kHeadDim == 256) {
       qk_accumulate_chunk<kHeadDim, kDChunk>(s_acc, &s_q[0][0], &s_kv[0][0],
@@ -209,8 +215,8 @@ __global__ __launch_bounds__(
 
     if constexpr (kHeadDim == 256) {
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
-          &s_kv[0][0], k_cache, s_slot_head, s_valid, 128, tid);
+      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false, false>(
+          &s_kv[0][0], k_cache, s_slot_head, s_valid, 128, tid, k_scales);
       __syncthreads();
       qk_accumulate_chunk<kHeadDim, kDChunk>(s_acc, &s_q[0][0], &s_kv[0][0],
                                              q_row_smem, k_row_smem, 32);
@@ -226,10 +232,12 @@ __global__ __launch_bounds__(
     const bool vld1 = (s_valid[c0 + 1] != 0u);
     const bool vld4 = (s_valid[c0 + 4] != 0u);
     const bool vld5 = (s_valid[c0 + 5] != 0u);
-    const float ks0 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 0];
-    const float ks1 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 1];
-    const float ks4 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 4];
-    const float ks5 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 5];
+    constexpr bool kPreScaled =
+        (kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_K8V4);
+    const float ks0 = kPreScaled ? scale_log2 : s_ks[c0 + 0];
+    const float ks1 = kPreScaled ? scale_log2 : s_ks[c0 + 1];
+    const float ks4 = kPreScaled ? scale_log2 : s_ks[c0 + 4];
+    const float ks5 = kPreScaled ? scale_log2 : s_ks[c0 + 5];
 
     float alpha_e;
     {
@@ -260,7 +268,7 @@ __global__ __launch_bounds__(
         l_e = l_e * alpha_e + tile_l_e;
         m_e = m_new_e;
       }
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kPreScaled) {
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
             __floats2half2_rn(pe0, pe1);
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
@@ -303,7 +311,7 @@ __global__ __launch_bounds__(
         l_o = l_o * alpha_o + tile_l_o;
         m_o = m_new_o;
       }
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kPreScaled) {
         *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
             __floats2half2_rn(po2, po3);
         *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =
@@ -322,8 +330,8 @@ __global__ __launch_bounds__(
     // 4. PV via Volta HMMA884 (O[kBM, D] += P[kBM, 32] @ V[32, D]).
     const int32_t v_k_sub = lane & 3;
     const int32_t pv_base_c4 = ((lane >> 2) & 3) * 2 + ((lane & 16) >> 4);
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
-        &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
+    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false, true>(
+        &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid, v_scales);
     __syncthreads();
 
     if constexpr (kHeadDim == 64) {
@@ -338,8 +346,8 @@ __global__ __launch_bounds__(
                            &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
                            v_k_sub);
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
-          &s_kv[0][0], v_cache, s_slot_head, s_valid, 128, tid);
+      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false, true>(
+          &s_kv[0][0], v_cache, s_slot_head, s_valid, 128, tid, v_scales);
       __syncthreads();
       pv_accumulate_4tiles(o_acc.t4, o_acc.t5, o_acc.t6, o_acc.t7,
                            &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
@@ -409,8 +417,7 @@ OnecatStatus launch_paged_prefill_impl(const OnecatPagedAttnDesc* desc,
   flash_v100_paged_prefill_kernel<kHeadDim, kCodec>
       <<<grid, kPrefillThreads, 0, cu_stream>>>(
           static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
-          static_cast<const float*>(desc->k_scales),
-          static_cast<const float*>(desc->v_scales), desc->block_table,
+          desc->k_scales, desc->v_scales, desc->block_table,
           desc->seq_lens, desc->query_start_loc,
           static_cast<__half*>(desc->output), desc->max_blocks_per_seq,
           desc->num_q_heads, desc->num_kv_heads, desc->block_size,
@@ -464,6 +471,15 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
       }
       return launch_paged_prefill_impl<256, ONECAT_KV_TQ4_NC>(desc, cur_dev,
                                                               cu_stream);
+    case ONECAT_KV_K8V4:
+      if ((desc->head_dim % 64) != 0) {
+        onecat::detail::set_last_error(
+            "onecat_paged_attention(prefill): ONECAT_KV_K8V4 requires "
+            "head_dim % 64 == 0");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      return launch_paged_prefill_codec<ONECAT_KV_K8V4>(desc, cur_dev,
+                                                        cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

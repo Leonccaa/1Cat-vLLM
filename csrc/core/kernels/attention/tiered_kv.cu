@@ -114,61 +114,83 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_pack_blocks_kernel(
   if (pb < 0) {
     return;
   }
-  const int64_t layer_stride =
-      2LL * (static_cast<int64_t>(d.data_bytes_per_block) +
-             static_cast<int64_t>(d.scale_bytes_per_block));
+  const int32_t k_data = d.data_bytes_per_block;
+  const int32_t v_data =
+      (d.v_data_bytes_per_block > 0) ? d.v_data_bytes_per_block : k_data;
+  const int32_t k_scale = d.scale_bytes_per_block;
+  const int32_t v_scale =
+      (d.v_scale_bytes_per_block > 0) ? d.v_scale_bytes_per_block : k_scale;
+  const int64_t layer_stride = static_cast<int64_t>(k_data) + v_data + k_scale +
+                               v_scale;
   const int64_t block_stride = static_cast<int64_t>(d.num_layers) * layer_stride;
   auto* stage_base =
       static_cast<uint8_t*>(d.packed_staging) + block_stride * b + layer_stride * l;
 
-  const int32_t data_u4 =
-      d.data_bytes_per_block / static_cast<int32_t>(sizeof(uint4));
+  const int32_t k_u4 = k_data / static_cast<int32_t>(sizeof(uint4));
+  const int32_t v_u4 = v_data / static_cast<int32_t>(sizeof(uint4));
   auto* k_arena = static_cast<uint4*>(d.layer_k_ptrs[l]) +
-                  static_cast<int64_t>(pb) * data_u4;
+                  static_cast<int64_t>(pb) * k_u4;
   auto* v_arena = static_cast<uint4*>(d.layer_v_ptrs[l]) +
-                  static_cast<int64_t>(pb) * data_u4;
+                  static_cast<int64_t>(pb) * v_u4;
   auto* k_stage = reinterpret_cast<uint4*>(stage_base);
-  auto* v_stage = reinterpret_cast<uint4*>(stage_base + d.data_bytes_per_block);
+  auto* v_stage = reinterpret_cast<uint4*>(stage_base + k_data);
 
   if (d.pack_to_staging != 0) {
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < k_u4;
          i += static_cast<int32_t>(blockDim.x)) {
       k_stage[i] = __ldg(k_arena + i);
+    }
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < v_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
       v_stage[i] = __ldg(v_arena + i);
     }
   } else {
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < k_u4;
          i += static_cast<int32_t>(blockDim.x)) {
       k_arena[i] = __ldg(k_stage + i);
+    }
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < v_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
       v_arena[i] = __ldg(v_stage + i);
     }
   }
 
-  if (d.scale_bytes_per_block > 0 && d.layer_ks_ptrs != nullptr &&
+  if ((k_scale > 0 || v_scale > 0) && d.layer_ks_ptrs != nullptr &&
       d.layer_vs_ptrs != nullptr) {
-    const int32_t scale_f4 =
-        d.scale_bytes_per_block / static_cast<int32_t>(sizeof(float4));
+    const int64_t ks_off = static_cast<int64_t>(k_data) + v_data;
+    const int64_t vs_off = ks_off + k_scale;
+    const int32_t k_su4 = k_scale / static_cast<int32_t>(sizeof(uint4));
+    const int32_t v_su4 = v_scale / static_cast<int32_t>(sizeof(uint4));
     void* ks_ptr = d.layer_ks_ptrs[l];
     void* vs_ptr = d.layer_vs_ptrs[l];
-    if (ks_ptr != nullptr && vs_ptr != nullptr) {
+    if (k_scale > 0 && ks_ptr != nullptr) {
       auto* ks_arena =
-          static_cast<float4*>(ks_ptr) + static_cast<int64_t>(pb) * scale_f4;
-      auto* vs_arena =
-          static_cast<float4*>(vs_ptr) + static_cast<int64_t>(pb) * scale_f4;
-      const int64_t ks_off = 2LL * d.data_bytes_per_block;
-      const int64_t vs_off = ks_off + d.scale_bytes_per_block;
-      auto* ks_stage = reinterpret_cast<float4*>(stage_base + ks_off);
-      auto* vs_stage = reinterpret_cast<float4*>(stage_base + vs_off);
+          static_cast<uint4*>(ks_ptr) + static_cast<int64_t>(pb) * k_su4;
+      auto* ks_stage = reinterpret_cast<uint4*>(stage_base + ks_off);
       if (d.pack_to_staging != 0) {
-        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < k_su4;
              i += static_cast<int32_t>(blockDim.x)) {
           ks_stage[i] = __ldg(ks_arena + i);
+        }
+      } else {
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < k_su4;
+             i += static_cast<int32_t>(blockDim.x)) {
+          ks_arena[i] = __ldg(ks_stage + i);
+        }
+      }
+    }
+    if (v_scale > 0 && vs_ptr != nullptr) {
+      auto* vs_arena =
+          static_cast<uint4*>(vs_ptr) + static_cast<int64_t>(pb) * v_su4;
+      auto* vs_stage = reinterpret_cast<uint4*>(stage_base + vs_off);
+      if (d.pack_to_staging != 0) {
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < v_su4;
+             i += static_cast<int32_t>(blockDim.x)) {
           vs_stage[i] = __ldg(vs_arena + i);
         }
       } else {
-        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+        for (int32_t i = static_cast<int32_t>(threadIdx.x); i < v_su4;
              i += static_cast<int32_t>(blockDim.x)) {
-          ks_arena[i] = __ldg(ks_stage + i);
           vs_arena[i] = __ldg(vs_stage + i);
         }
       }
@@ -1250,7 +1272,11 @@ OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
   if (desc->layer_k_ptrs == nullptr || desc->layer_v_ptrs == nullptr ||
       desc->phys_block_ids == nullptr || desc->packed_staging == nullptr ||
       desc->data_bytes_per_block <= 0 || (desc->data_bytes_per_block % 16) != 0 ||
-      desc->scale_bytes_per_block < 0 || (desc->scale_bytes_per_block % 16) != 0) {
+      desc->scale_bytes_per_block < 0 || (desc->scale_bytes_per_block % 16) != 0 ||
+      desc->v_data_bytes_per_block < 0 ||
+      (desc->v_data_bytes_per_block % 16) != 0 ||
+      desc->v_scale_bytes_per_block < 0 ||
+      (desc->v_scale_bytes_per_block % 16) != 0) {
     onecat::detail::set_last_error(
         "onecat_tiered_kv_pack_blocks: invalid pointers or 16B alignment");
     return ONECAT_ERR_INVALID_ARG;

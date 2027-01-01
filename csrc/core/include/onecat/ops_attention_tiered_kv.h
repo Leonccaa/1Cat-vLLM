@@ -28,9 +28,11 @@ typedef struct OnecatTieredKvPackDesc {
   void* packed_staging;          // Device or mapped host [num_blocks, block_stride]
   int32_t num_blocks;            // Number of blocks in this batch
   int32_t num_layers;            // Number of KV layers
-  int32_t data_bytes_per_block;  // K (or V) data bytes per block per layer (mult of 16)
-  int32_t scale_bytes_per_block; // K (or V) scale bytes per block per layer (0 or mult of 16)
-  int32_t pack_to_staging;       // 1 = GPU arena -> staging (evict), 0 = staging -> GPU arena
+  int32_t data_bytes_per_block;   // K data bytes per block per layer (mult of 16); V bytes when v_data_bytes_per_block == 0
+  int32_t scale_bytes_per_block;  // K scale bytes per block per layer (0 or mult of 16); V scale bytes when v_scale_bytes_per_block == 0
+  int32_t v_data_bytes_per_block; // V data bytes per block per layer (mult of 16); 0 = equal to data_bytes_per_block
+  int32_t v_scale_bytes_per_block; // V scale bytes per block per layer (0 or mult of 16); 0 = equal to scale_bytes_per_block
+  int32_t pack_to_staging;        // 1 = GPU arena -> staging (evict), 0 = staging -> GPU arena
 } OnecatTieredKvPackDesc;
 
 OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,

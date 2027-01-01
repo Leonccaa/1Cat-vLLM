@@ -146,6 +146,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
 endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
+onecat_add_test_if_exists(test_k8v4 "tests/test_k8v4")
 onecat_add_test_if_exists(test_comm_abort_rendezvous "tests/test_comm_abort_rendezvous")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_allreduce_load_reduce "tests/test_allreduce_load_reduce")

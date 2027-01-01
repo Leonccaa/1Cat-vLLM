@@ -418,11 +418,14 @@ impl SM70ExecutionPlan {
         if model_cfg.family == ModelFamily::MuseGlimmer
             && !matches!(
                 config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+                KvCodecKind::Fp16
+                    | KvCodecKind::Fp8E4m3
+                    | KvCodecKind::Int8PerTokenHead
+                    | KvCodecKind::K8V4
             )
         {
             bail!(
-                "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                "{} supports kv_codec fp16, fp8 (fp8_e4m3), int8 (int8_per_token_head), or k8v4 (got {})",
                 model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
@@ -450,6 +453,16 @@ impl SM70ExecutionPlan {
         )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
         let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
+        if kv_codec == KvCodecKind::K8V4 {
+            if model_cfg.family != ModelFamily::MuseGlimmer {
+                let fam = model_cfg.family.as_str();
+                bail!("kv_codec k8v4 is only supported for muse_glimmer (got {fam})");
+            }
+            if model_cfg.head_dim == 0 || !model_cfg.head_dim.is_multiple_of(64) {
+                let hd = model_cfg.head_dim;
+                bail!("kv_codec k8v4 requires head_dim % 64 == 0 and > 0 (got {hd})");
+            }
+        }
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
@@ -471,19 +484,18 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
                 KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
+                KvCodecKind::K8V4 => bail!("k8v4 unsupported for {}", model_cfg.family.as_str()),
             },
             ModelFamily::Mistral5 => match kv_codec {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
                 KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + dsa_sparse_tq4_nc_dcp",
-                KvCodecKind::Nvfp4Planar => {
-                    bail!(
-                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), int8 (int8_per_token_head), or tq4_nc (got {})",
-                        model_cfg.family.as_str(),
-                        kv_codec.as_str()
-                    );
-                }
+                KvCodecKind::Nvfp4Planar | KvCodecKind::K8V4 => bail!(
+                    "{} supports kv_codec fp16, fp8, int8, or tq4_nc (got {})",
+                    model_cfg.family.as_str(),
+                    kv_codec.as_str()
+                ),
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             ModelFamily::GlmLoop => "flash_v100_mla_dcp_latent576_sm70",

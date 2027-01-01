@@ -11798,6 +11798,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatTieredKvPackDesc",
+        Some("v_data_bytes_per_block"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_data_bytes_per_block),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
+        Some("v_scale_bytes_per_block"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_scale_bytes_per_block),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
         Some("pack_to_staging"),
         offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging),
     ),
@@ -14445,4 +14455,19 @@ fn test_abi_layout() {
         expected.is_empty(),
         "Rust expects ABI layout entries missing from C table: {expected:?}"
     );
+}
+
+#[test]
+fn test_abi_layout_k8v4() {
+    assert_eq!(ffi::OnecatKvCodec::ONECAT_KV_K8V4 as i32, 5);
+    assert_eq!(size_of::<ffi::OnecatTieredKvPackDesc>(), 80);
+    assert_eq!(
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_data_bytes_per_block),
+        64
+    );
+    assert_eq!(
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_scale_bytes_per_block),
+        68
+    );
+    assert_eq!(offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging), 72);
 }
