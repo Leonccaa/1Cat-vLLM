@@ -839,24 +839,23 @@ impl PagedKvPool {
         Some(id)
     }
 
-    /// Allocates a physical KV block strictly on DCP shard `shard % dcp_size`.
-    ///
-    /// Never falls back to a different DCP shard: if `free_unhashed_shards[shard]` is empty,
-    /// verifies that at least one unpinned RadixCache block exists on `shard` before evicting LRU
-    /// leaf blocks until `shard` yields a block, returning `None` cleanly when `shard` is pinned.
-    pub(crate) fn alloc_block_for_dcp_shard(&mut self, shard: usize) -> Option<usize> {
+    #[inline]
+    fn has_evictable_on_shard(&self, shard: usize) -> bool {
         let dcp = self.dcp_size.max(1);
-        let shard = shard % dcp;
+        self.radix.evictable_blocks() > 0
+            && (shard % dcp..self.blocks.len())
+                .step_by(dcp)
+                .any(|id| self.blocks[id].in_radix && self.blocks[id].ref_count == 0)
+    }
+
+    /// Allocates a physical KV block strictly on DCP shard `shard % dcp_size`, returning `None`
+    /// cleanly when `shard` has neither unhashed free nor evictable RadixCache blocks.
+    pub(crate) fn alloc_block_for_dcp_shard(&mut self, shard: usize) -> Option<usize> {
+        let shard = shard % self.dcp_size.max(1);
         if let Some(id) = self.take_from_unhashed_shard(shard) {
             return Some(id as usize);
         }
-        if self.radix.evictable_blocks() == 0 {
-            return None;
-        }
-        let has_evictable_on_shard = (shard..self.blocks.len())
-            .step_by(dcp)
-            .any(|id| self.blocks[id].in_radix && self.blocks[id].ref_count == 0);
-        if !has_evictable_on_shard {
+        if !self.has_evictable_on_shard(shard) {
             return None;
         }
         while self.free_unhashed_shards[shard].is_empty() {
@@ -873,11 +872,10 @@ impl PagedKvPool {
         if let Some(id) = self.take_from_unhashed_shard(preferred) {
             return Ok(id);
         }
-        // 2. When `dcp_size > 1`, evict from RadixCache into `free_unhashed_shards` until the
-        //    requested parity shard has a block (preserving DCP parity instead of returning a
-        //    single arbitrary-parity LRU leaf block). A block of another shard that comes free on
-        //    the way serves one of the next pages.
-        if self.dcp_size > 1 {
+        // 2. When `dcp_size > 1`, evict from RadixCache into `free_unhashed_shards` only if the
+        //    requested parity shard actually has an evictable cached block (preserving DCP parity
+        //    without wiping other shards' RadixCache when `preferred` is fully pinned).
+        if self.dcp_size > 1 && self.has_evictable_on_shard(preferred) {
             while self.free_unhashed_shards[preferred].is_empty() {
                 if !self.evict_one_radix_to_unhashed() {
                     break;

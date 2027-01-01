@@ -21,6 +21,7 @@ use super::stage_spec_access::{
     require_speculator, verify_tokens_buf,
 };
 use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
+use super::stage_step_pack::{filter_output_slot_tokens, forward_logit_indices};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
@@ -302,16 +303,16 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             }
         }
         None => {
-            let logit_indices = if step.input.is_pure_decode || is_verify {
+            let sanitized_logits = if step.input.is_pure_decode || is_verify {
                 None
             } else {
-                Some(step.input.logit_token_indices.as_slice())
+                Some(forward_logit_indices(step))
             };
             let _ = runner.forward_prepared(
                 sess,
                 tp_comm,
                 step.input.forward_dims(),
-                logit_indices,
+                sanitized_logits.as_deref(),
                 stream,
             )?;
             if is_verify {
@@ -669,7 +670,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     if is_dspark_prefill {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
         if has_pen {
-            record_output_tokens_tls(&step.input.state_slots, &host_tokens);
+            let (out_slots, out_tokens) = filter_output_slot_tokens(step, &host_tokens);
+            if !out_slots.is_empty() {
+                record_output_tokens_tls(&out_slots, &out_tokens);
+            }
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
             require_speculator(runner)?.draft_commit_context(
@@ -729,7 +733,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     if rank == 0 || has_pen {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
         if has_pen {
-            record_output_tokens_tls(&step.input.state_slots, &host_tokens);
+            let (out_slots, out_tokens) = filter_output_slot_tokens(step, &host_tokens);
+            if !out_slots.is_empty() {
+                record_output_tokens_tls(&out_slots, &out_tokens);
+            }
         }
         Ok(StageRankReply::Ready(if rank == 0 {
             StageStepReply::Standard {

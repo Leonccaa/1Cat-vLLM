@@ -21,6 +21,7 @@ use super::looped_pp_async::{
     send_loop_async,
 };
 use super::looped_pp_step::finish_looped_stage3_standard;
+use super::stage_step_pack::forward_logit_indices;
 use super::stage_step_spec::{
     record_prompt_tokens_tls, reset_sparse_slots_tls, run_verify6_sparse_rejection,
     seed_penalty_slots_tls,
@@ -376,12 +377,22 @@ fn execute_stage3_full(
     apply_frame_maintenance(ctx, runner, async_state, frame)?;
     let prep = prepare_looped_frame(ctx, runner, async_state, frame, true)?;
     let step = &frame.step;
+    let sanitized_logits = if !prep.is_prefill_dspark_ctx
+        && !prep.is_verify
+        && !step.input.is_pure_decode
+        && prep.use_graph_key.is_none()
+        && !step.input.logit_token_indices.is_empty()
+    {
+        Some(forward_logit_indices(step))
+    } else {
+        None
+    };
     let logit_indices = if prep.is_prefill_dspark_ctx {
         Some(&[][..])
     } else if prep.is_verify || step.input.is_pure_decode || prep.use_graph_key.is_some() {
         None
-    } else if !step.input.logit_token_indices.is_empty() {
-        Some(step.input.logit_token_indices.as_slice())
+    } else if let Some(ref indices) = sanitized_logits {
+        Some(indices.as_ref())
     } else {
         Some(&[][..])
     };
