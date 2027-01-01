@@ -24,7 +24,7 @@ use crate::grammar::{
     compile_tool_grammar_with_response, parse_anthropic_tool_choice,
     resolve_active_mask_constraint,
 };
-use crate::lora_api::resolve_requested_lora;
+use crate::lora_api::resolve_requested_lora_anthropic;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{
     ReasoningParse, finish_reason_error_spec, resolve_reasoning_parse, validate_kv_capacity,
@@ -164,11 +164,9 @@ pub(crate) fn prepare_anthropic_prompt(
             .and_then(|c| c.effort.as_deref()),
     );
     if enable_thinking.is_none() {
-        enable_thinking = input
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|m| m.get("enable_thinking"))
-            .and_then(Value::as_bool);
+        enable_thinking = crate::openai::openai_prompt::resolve_enable_thinking_from_kwargs(
+            input.chat_template_kwargs.as_ref(),
+        );
     }
     let rendered = chat_renderer.render(
         &tmpl_msgs,
@@ -245,9 +243,12 @@ pub async fn anthropic_messages_handler(
     }
 
     let model = req.model.unwrap_or_else(|| state.served_name.clone());
-    let lora_adapter = match resolve_requested_lora(&state, &model) {
+    let lora_adapter = match resolve_requested_lora_anthropic(&state, &model) {
         Ok(a) => a,
-        Err(resp) => return *resp,
+        Err(resp) => {
+            guard.finish_err();
+            return *resp;
+        }
     };
     let thinking_budget = req
         .thinking

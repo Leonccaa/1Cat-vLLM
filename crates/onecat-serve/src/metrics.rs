@@ -16,6 +16,7 @@ use onecat_engine::EngineStats;
 pub enum EndpointKind {
     ChatCompletions,
     Completions,
+    Embeddings,
     Responses,
     AnthropicMessages,
     Tokenize,
@@ -31,6 +32,7 @@ pub struct ServeMetrics {
     auth_failed: AtomicU64,
     chat_requests: AtomicU64,
     comp_requests: AtomicU64,
+    embeddings_requests: AtomicU64,
     responses_requests: AtomicU64,
     anthropic_requests: AtomicU64,
     tokenize_requests: AtomicU64,
@@ -73,6 +75,7 @@ impl ServeMetrics {
             auth_failed: AtomicU64::new(0),
             chat_requests: AtomicU64::new(0),
             comp_requests: AtomicU64::new(0),
+            embeddings_requests: AtomicU64::new(0),
             responses_requests: AtomicU64::new(0),
             anthropic_requests: AtomicU64::new(0),
             tokenize_requests: AtomicU64::new(0),
@@ -112,6 +115,9 @@ impl ServeMetrics {
             }
             EndpointKind::Completions => {
                 self.comp_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            EndpointKind::Embeddings => {
+                self.embeddings_requests.fetch_add(1, Ordering::Relaxed);
             }
             EndpointKind::Responses => {
                 self.responses_requests.fetch_add(1, Ordering::Relaxed);
@@ -300,6 +306,7 @@ impl ServeMetrics {
     pub fn requests_total(&self) -> u64 {
         self.chat_requests.load(Ordering::Relaxed)
             + self.comp_requests.load(Ordering::Relaxed)
+            + self.embeddings_requests.load(Ordering::Relaxed)
             + self.responses_requests.load(Ordering::Relaxed)
             + self.anthropic_requests.load(Ordering::Relaxed)
             + self.tokenize_requests.load(Ordering::Relaxed)
@@ -393,7 +400,7 @@ pub fn render_prometheus_with_accel(
     model_name: &str,
 ) -> String {
     let mut out = render_prometheus_with_serve(stats, serve, model_name);
-    let escaped = model_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = super::metrics_spec::escape_prom_label(model_name);
     if let Some(info) = spec {
         let is_active = info.active && stats.mtp_steps > 0 && info.method.is_some();
         let method = if is_active {
@@ -432,7 +439,7 @@ pub fn render_prometheus_with_serve(
     serve: Option<&ServeMetrics>,
     model_name: &str,
 ) -> String {
-    let escaped = model_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = super::metrics_spec::escape_prom_label(model_name);
     let mut out = String::with_capacity(2048);
     let prefix_hit_ratio = if stats.prefix_cache_total_prompt_tokens > 0 {
         stats.prefix_cache_hit_tokens as f64 / stats.prefix_cache_total_prompt_tokens as f64
@@ -642,6 +649,7 @@ pub fn render_prometheus_with_serve(
              # TYPE onecat_http_requests_total counter\n\
              onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"chat_completions\"}} {}\n\
              onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"completions\"}} {}\n\
+             onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"embeddings\"}} {}\n\
              onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"responses\"}} {}\n\
              onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"anthropic_messages\"}} {}\n\
              onecat_http_requests_total{{model=\"{escaped}\",endpoint=\"tokenize\"}} {}\n\
@@ -662,13 +670,21 @@ pub fn render_prometheus_with_serve(
              # TYPE onecat_time_to_first_token_seconds summary\n\
              onecat_time_to_first_token_seconds_sum{{model=\"{escaped}\"}} {:.6}\n\
              onecat_time_to_first_token_seconds_count{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_time_to_first_token_seconds_mean Mean time to first token latency in seconds.\n\
+             # TYPE onecat_time_to_first_token_seconds_mean gauge\n\
              onecat_time_to_first_token_seconds_mean{{model=\"{escaped}\"}} {:.6}\n\
+             # HELP onecat_time_to_first_token_seconds_max Maximum observed time to first token latency in seconds.\n\
+             # TYPE onecat_time_to_first_token_seconds_max gauge\n\
              onecat_time_to_first_token_seconds_max{{model=\"{escaped}\"}} {:.6}\n\
              # HELP onecat_time_per_output_token_seconds Inter-token decode latency summary.\n\
              # TYPE onecat_time_per_output_token_seconds summary\n\
              onecat_time_per_output_token_seconds_sum{{model=\"{escaped}\"}} {:.6}\n\
              onecat_time_per_output_token_seconds_count{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_time_per_output_token_seconds_mean Mean inter-token decode latency in seconds.\n\
+             # TYPE onecat_time_per_output_token_seconds_mean gauge\n\
              onecat_time_per_output_token_seconds_mean{{model=\"{escaped}\"}} {:.6}\n\
+             # HELP onecat_time_per_output_token_seconds_max Maximum observed inter-token decode latency in seconds.\n\
+             # TYPE onecat_time_per_output_token_seconds_max gauge\n\
              onecat_time_per_output_token_seconds_max{{model=\"{escaped}\"}} {:.6}",
             m.active_requests.load(Ordering::Relaxed),
             m.inflight_requests.load(Ordering::Relaxed),
@@ -676,6 +692,7 @@ pub fn render_prometheus_with_serve(
             m.auth_failed.load(Ordering::Relaxed),
             m.chat_requests.load(Ordering::Relaxed),
             m.comp_requests.load(Ordering::Relaxed),
+            m.embeddings_requests.load(Ordering::Relaxed),
             m.responses_requests.load(Ordering::Relaxed),
             m.anthropic_requests.load(Ordering::Relaxed),
             m.tokenize_requests.load(Ordering::Relaxed),
@@ -703,10 +720,6 @@ pub fn render_prometheus_with_serve(
         let dec_sum_s = m.req_decode_time_sum_us.load(Ordering::Relaxed) as f64 / 1e6;
         let dec_cnt = m.req_decode_time_count.load(Ordering::Relaxed);
         let req_cnt = m.req_summary_count.load(Ordering::Relaxed).max(ttft_cnt);
-        let eff_pf_sum = if pf_cnt > 0 { pf_sum_s } else { ttft_sum_s };
-        let eff_pf_cnt = if pf_cnt > 0 { pf_cnt } else { ttft_cnt };
-        let eff_dec_sum = if dec_cnt > 0 { dec_sum_s } else { tpot_sum_s };
-        let eff_dec_cnt = if dec_cnt > 0 { dec_cnt } else { req_cnt };
         let _ = writeln!(
             out,
             "# HELP vllm:num_requests_running Number of requests currently running (Studio compat).\n\
@@ -749,10 +762,10 @@ pub fn render_prometheus_with_serve(
             stats.kv_util,
             ttft_sum_s,
             ttft_cnt,
-            eff_pf_sum,
-            eff_pf_cnt,
-            eff_dec_sum,
-            eff_dec_cnt,
+            pf_sum_s,
+            pf_cnt,
+            dec_sum_s,
+            dec_cnt,
             m.served_prompt_tokens.load(Ordering::Relaxed),
             req_cnt,
             m.served_completion_tokens.load(Ordering::Relaxed),

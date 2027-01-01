@@ -60,6 +60,7 @@ pub(super) struct SessionTurn {
 pub(super) struct ActiveRealtimeTurn {
     pub(super) response_id: String,
     pub(super) item_id: String,
+    pub(super) _inflight_guard: crate::ops_middleware::InflightGuard,
     pub(super) handle: GenerationHandle,
     pub(super) parser: OutputStreamParser,
     pub(super) emit_audio_transcript: bool,
@@ -305,6 +306,10 @@ pub(super) async fn start_realtime_response(
     {
         return false;
     }
+    let inflight_guard = match crate::realtime_types::admit_realtime_turn(&state.ops) {
+        Ok(g) => g,
+        Err((code, msg)) => return send_json(ws_tx, &ev_error(code, msg)).await,
+    };
 
     let extra_inst = override_cfg
         .and_then(|v| v.get("instructions"))
@@ -493,6 +498,7 @@ pub(super) async fn start_realtime_response(
     session.active = Some(ActiveRealtimeTurn {
         response_id,
         item_id,
+        _inflight_guard: inflight_guard,
         handle,
         parser,
         emit_audio_transcript,

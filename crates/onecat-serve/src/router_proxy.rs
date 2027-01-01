@@ -478,7 +478,7 @@ async fn proxy_post_with_affinity(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/v1/chat/completions".to_string());
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
     let max_body = state.config().max_body_bytes.max(1024);
     let body_bytes: Bytes = match axum::body::to_bytes(req.into_body(), max_body).await {
         Ok(b) => b,
@@ -489,6 +489,16 @@ async fn proxy_post_with_affinity(
                 format!("failed to read request body: {e}"),
             );
         }
+    };
+    let is_anthropic = path_q.starts_with("/v1/messages");
+    let body_bytes = match crate::gzip_body::decompress_bytes_if_gzip(
+        &mut headers,
+        body_bytes,
+        max_body,
+        is_anthropic,
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
     };
 
     let plan = if use_prefix_affinity {

@@ -7,6 +7,20 @@ use std::fmt::Write;
 use onecat_engine::{L2StateMetrics, MfuCounters, SchedulerMetricsSnapshot, SpecTelemetryStats};
 use serde_json::{Value, json};
 
+/// Escapes a Prometheus label value per the text exposition format (`\`, `"`, and `\n`).
+pub(crate) fn escape_prom_label(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Builds the `/v1/1cat/status` `prefix_cache.l2_state` JSON payload when Premix L2 state tiering is active.
 pub(crate) fn build_prefix_state_l2_status(m: &L2StateMetrics) -> Option<Value> {
     (m.capacity > 0).then(|| {

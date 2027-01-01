@@ -462,3 +462,156 @@ async fn worker_admin_invalid_json_returns_400_openai_error() {
         assert_eq!(val["error"]["code"], 400);
     }
 }
+
+fn assert_prometheus_families_grouped_and_typed(prom: &str) {
+    let mut seen_families = std::collections::HashSet::new();
+    let mut active_family = "";
+    for line in prom.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let family = rest.split_whitespace().next().unwrap_or("");
+            assert!(
+                seen_families.insert(family.to_string()),
+                "duplicate # TYPE for family `{family}` in:\n{prom}"
+            );
+            active_family = family;
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let sample = line.split(['{', ' ']).next().unwrap_or("");
+        assert_eq!(
+            sample, active_family,
+            "sample `{sample}` emitted under wrong/missing # TYPE `{active_family}` in:\n{prom}"
+        );
+    }
+}
+
+#[test]
+fn p1_11_dp_and_pd_router_prometheus_group_families_with_types_and_escaped_labels() {
+    let dp = PrefixAwareRouter::new(RouterConfig {
+        workers: vec![
+            "http://10.0.0.1:18000".into(),
+            "http://10.0.0.2:18000".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let dp_prom = dp.render_prometheus();
+    assert_prometheus_families_grouped_and_typed(&dp_prom);
+    assert!(dp_prom.contains("# TYPE onecat_router_worker_inflight gauge"));
+    assert!(dp_prom.contains("# TYPE onecat_router_worker_routed_total counter"));
+
+    let pd = crate::router_pd::PdDisaggRouter::new(RouterConfig {
+        prefill_workers: vec![
+            "http://10.0.1.1:18001".into(),
+            "http://10.0.1.2:18001".into(),
+        ],
+        decode_workers: vec![
+            "http://10.0.2.1:18002".into(),
+            "http://10.0.2.2:18002".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let pd_prom = pd.render_prometheus();
+    assert_prometheus_families_grouped_and_typed(&pd_prom);
+    assert!(pd_prom.contains("# TYPE onecat_pd_router_prefill_healthy gauge"));
+    assert!(pd_prom.contains("# TYPE onecat_pd_router_worker_inflight gauge"));
+    assert!(pd_prom.contains("# TYPE onecat_pd_router_worker_routed_total counter"));
+
+    assert_eq!(
+        crate::metrics_spec::escape_prom_label("http://a\\b\"c\nd"),
+        "http://a\\\\b\\\"c\\nd"
+    );
+}
+
+#[tokio::test]
+async fn p1_6_dp_router_decompresses_gzip_rejects_bad_gzip_and_zip_bomb() {
+    use axum::routing::post;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let gz_compress = |raw: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|body: axum::body::Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                Json(json!({ "echo_model": parsed["model"] }))
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let router = PrefixAwareRouter::new(RouterConfig {
+        workers: vec![format!("http://{addr}")],
+        max_body_bytes: 2048,
+        ..Default::default()
+    })
+    .unwrap();
+    let app = build_dp_router(Arc::clone(&router));
+
+    // 1. Valid gzip-encoded JSON forwards decompressed body cleanly.
+    let gz_ok =
+        gz_compress(br#"{"model":"deepseek-v41","messages":[{"role":"user","content":"hi"}]}"#);
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("content-encoding", "gzip")
+                .body(Body::from(gz_ok))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let ok_val: Value =
+        serde_json::from_slice(&to_bytes(resp_ok.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(ok_val["echo_model"], "deepseek-v41");
+
+    // 2. Corrupted gzip returns 400 Bad Request.
+    let resp_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("content-encoding", "gzip")
+                .body(Body::from(&b"not-a-gzip-stream"[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Zip bomb (> max_body_bytes decompressed) returns 413 Payload Too Large.
+    let gz_bomb = gz_compress(&vec![b' '; 8192]);
+    let resp_bomb = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("content-encoding", "x-gzip")
+                .body(Body::from(gz_bomb))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bomb.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    backend.abort();
+}

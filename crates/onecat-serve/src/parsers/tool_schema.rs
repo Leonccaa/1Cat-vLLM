@@ -316,6 +316,7 @@ impl ToolParamSchemaIndex {
                         ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR)
                     }
                 }
+                ParamTypeHint::FlexibleString { .. } if is_str => ParamTypeHint::String,
                 hint => hint,
             }
         });

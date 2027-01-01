@@ -10,116 +10,28 @@ use std::time::{Duration, Instant};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
-use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine, TokenOutput};
-use serde_json::{Value, json};
+use onecat_engine::{FinishReason, GenerationHandle, OnecatEngine};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::metrics::{ActiveRequestGuard, ServeMetrics};
 use crate::openai_stream::ChatSseDriver;
 use crate::openai_types::{
-    ChatCompletionChunk, CompletionChoice, CompletionResponse, Usage, format_chat_token_logprob,
-    format_completion_top_logprobs_with,
+    ChatCompletionChunk, CompletionChoice, CompletionResponse, format_chat_token_logprob,
 };
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{OutputStreamParser, ParserFamily, ToolParamSchemaIndex};
 
-/// Tracks per-token character offsets for `/v1/completions` logprobs independently of
-/// stop-string holdback and truncation in `TokenOutput.text_delta`.
-#[derive(Debug, Default)]
-pub(crate) struct CompletionOffsetTracker {
-    text_offset: usize,
-    pending_utf8_ids: Vec<i32>,
-}
+#[path = "openai_multi_helpers.rs"]
+mod multi_helpers;
 
-impl CompletionOffsetTracker {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn with_initial_offset(text_offset: usize) -> Self {
-        Self {
-            text_offset,
-            pending_utf8_ids: Vec::new(),
-        }
-    }
-
-    pub(crate) fn next_token_label_and_offset(
-        &mut self,
-        tok: &TokenOutput,
-        mut decode_raw: impl FnMut(i32) -> String,
-        mut decode_slice: impl FnMut(&[i32]) -> String,
-    ) -> (String, usize) {
-        let offset = self.text_offset;
-        if tok.token_id < 0 {
-            let label = tok.text_delta.clone();
-            self.text_offset += label.chars().count();
-            return (label, offset);
-        }
-        let label = decode_raw(tok.token_id);
-        let advance = if !self.pending_utf8_ids.is_empty() || label.contains('\u{FFFD}') {
-            self.pending_utf8_ids.push(tok.token_id);
-            let combined = decode_slice(&self.pending_utf8_ids);
-            if !combined.ends_with('\u{FFFD}')
-                || tok.finish_reason.is_some()
-                || self.pending_utf8_ids.len() >= 4
-            {
-                self.pending_utf8_ids.clear();
-                combined.chars().count()
-            } else {
-                0
-            }
-        } else {
-            label.chars().count()
-        };
-        self.text_offset += advance;
-        (label, offset)
-    }
-}
-
-pub(crate) fn format_completion_token_logprob_tracked_with(
-    tok: &TokenOutput,
-    tracker: &mut CompletionOffsetTracker,
-    return_tokens_as_token_ids: bool,
-    mut decode_raw: impl FnMut(i32) -> String,
-    decode_slice: impl FnMut(&[i32]) -> String,
-) -> Option<Value> {
-    let lp = tok.logprob_info.as_ref()?;
-    let (decoded_str, text_offset) =
-        tracker.next_token_label_and_offset(tok, &mut decode_raw, decode_slice);
-    let use_token_ids = return_tokens_as_token_ids && tok.token_id >= 0;
-    let token_str = if use_token_ids {
-        format!("token_id:{}", tok.token_id)
-    } else {
-        decoded_str
-    };
-    let top_map = if use_token_ids {
-        format_completion_top_logprobs_with(lp, |tid| format!("token_id:{tid}"))
-    } else {
-        format_completion_top_logprobs_with(lp, decode_raw)
-    };
-    Some(json!({
-        "text_offset": [text_offset],
-        "tokens": [token_str],
-        "token_logprobs": [lp.logprob],
-        "top_logprobs": [Value::Object(top_map)],
-    }))
-}
-
-pub(crate) fn format_completion_token_logprob_tracked(
-    engine: &OnecatEngine,
-    tok: &TokenOutput,
-    tracker: &mut CompletionOffsetTracker,
-    return_tokens_as_token_ids: bool,
-) -> Option<Value> {
-    format_completion_token_logprob_tracked_with(
-        tok,
-        tracker,
-        return_tokens_as_token_ids,
-        |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
-        |ids| engine.decode(ids).unwrap_or_default(),
-    )
-}
+#[cfg(test)]
+pub(crate) use multi_helpers::format_completion_token_logprob_tracked_with;
+pub(crate) use multi_helpers::{
+    CompletionOffsetTracker, MultiChoiceError, MultiSseMsg, MultiUsageMeta,
+    format_completion_token_logprob_tracked,
+};
+use multi_helpers::{build_aggregated_usage, build_multi_error_payload, inject_usage_into_chunk};
 
 /// RAII broadcast guard held by the SSE stream; dropping it on client disconnect wakes every
 /// spawned `n > 1` choice task immediately so all remaining `GenerationHandle`s cancel at once.
@@ -129,74 +41,6 @@ impl Drop for MultiSseCancelGuard {
     fn drop(&mut self) {
         let _ = self.0.send(true);
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MultiChoiceError {
-    pub(crate) err_type: &'static str,
-    pub(crate) message: &'static str,
-}
-
-impl MultiChoiceError {
-    pub(crate) const INVALID_TOOL_CALL: Self = Self {
-        err_type: "invalid_tool_call",
-        message: "model emitted a malformed tool call; no complete call was produced",
-    };
-
-    pub(crate) const TIMEOUT: Self = Self {
-        err_type: "timeout_error",
-        message: "request exceeded configured timeout",
-    };
-
-    pub(crate) const STREAM_EOF: Self = Self {
-        err_type: "stream_eof",
-        message: "generation stream ended unexpectedly before completion",
-    };
-
-    pub(crate) fn from_finish_reason(reason: FinishReason) -> Option<Self> {
-        crate::openai::openai_prompt::finish_reason_error_spec(reason)
-            .map(|(_, err_type, message)| Self { err_type, message })
-    }
-}
-
-pub(crate) enum MultiSseMsg {
-    Payload(String),
-    Done {
-        choice_idx: usize,
-        prompt_idx: usize,
-        completion_tokens: usize,
-        cached_tokens: usize,
-        error: Option<MultiChoiceError>,
-    },
-}
-
-fn build_multi_error_payload(failed: &mut Vec<(usize, MultiChoiceError)>) -> Option<String> {
-    if failed.is_empty() {
-        return None;
-    }
-    failed.sort_unstable_by_key(|(idx, _)| *idx);
-    failed.dedup_by_key(|(idx, _)| *idx);
-    let failed_indices: Vec<usize> = failed.iter().map(|(idx, _)| *idx).collect();
-    let primary = failed
-        .iter()
-        .find(|(_, e)| e.err_type == MultiChoiceError::TIMEOUT.err_type)
-        .or_else(|| failed.first())
-        .map(|(_, e)| *e)?;
-    serde_json::to_string(&json!({
-        "error": {
-            "type": primary.err_type,
-            "message": primary.message,
-            "failed_indices": failed_indices,
-        }
-    }))
-    .ok()
-}
-
-pub(crate) struct MultiUsageMeta {
-    pub(crate) req_id: String,
-    pub(crate) model: String,
-    pub(crate) created: u64,
-    pub(crate) is_completion: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,12 +60,13 @@ pub(crate) fn unfold_multi_sse(
         guard: ActiveRequestGuard,
         prompt_len: usize,
         cached_by_prompt: Vec<Option<usize>>,
+        completion_by_choice: Vec<usize>,
+        reasoning_by_choice: Vec<usize>,
         t_submit: Instant,
         first_payload_t: Option<Instant>,
         last_payload_t: Option<Instant>,
         span: ActiveRequestSpan,
         usage_meta: Option<MultiUsageMeta>,
-        total_completion: usize,
         failed_choices: Vec<(usize, MultiChoiceError)>,
         pending_tail: VecDeque<Event>,
         finished: bool,
@@ -232,12 +77,13 @@ pub(crate) fn unfold_multi_sse(
         guard,
         prompt_len,
         cached_by_prompt: vec![None; prompt_count.max(1)],
+        completion_by_choice: Vec::new(),
+        reasoning_by_choice: Vec::new(),
         t_submit,
         first_payload_t: None,
         last_payload_t: None,
         span,
         usage_meta,
-        total_completion: 0,
         failed_choices: Vec::new(),
         pending_tail: VecDeque::new(),
         finished: false,
@@ -251,7 +97,15 @@ pub(crate) fn unfold_multi_sse(
                 return None;
             }
             match st.rx.recv().await {
-                Some(MultiSseMsg::Payload(p)) => {
+                Some(MultiSseMsg::Payload {
+                    payload,
+                    choice_idx,
+                    prompt_idx,
+                    completion_tokens,
+                    cached_tokens,
+                    reasoning_tokens,
+                    attach_usage,
+                }) => {
                     let now = Instant::now();
                     match st.last_payload_t {
                         None => {
@@ -261,16 +115,56 @@ pub(crate) fn unfold_multi_sse(
                         Some(prev) => st.span.record_decode(now.duration_since(prev)),
                     }
                     st.last_payload_t = Some(now);
-                    return Some((Ok::<Event, Infallible>(Event::default().data(p)), st));
+                    if st.completion_by_choice.len() <= choice_idx {
+                        st.completion_by_choice.resize(choice_idx + 1, 0);
+                        st.reasoning_by_choice.resize(choice_idx + 1, 0);
+                    }
+                    st.completion_by_choice[choice_idx] =
+                        st.completion_by_choice[choice_idx].max(completion_tokens);
+                    st.reasoning_by_choice[choice_idx] =
+                        st.reasoning_by_choice[choice_idx].max(reasoning_tokens);
+                    if let Some(slot) = st.cached_by_prompt.get_mut(prompt_idx)
+                        && (cached_tokens > 0 || (slot.is_none() && completion_tokens > 0))
+                    {
+                        *slot = Some(slot.map_or(cached_tokens, |prev| prev.min(cached_tokens)));
+                    }
+                    let out_payload = if attach_usage
+                        && let Some(ref u) = st.usage_meta
+                        && u.continuous_usage_stats
+                    {
+                        let usage = build_aggregated_usage(
+                            st.prompt_len,
+                            &st.cached_by_prompt,
+                            &st.completion_by_choice,
+                            &st.reasoning_by_choice,
+                            u,
+                            None,
+                        );
+                        inject_usage_into_chunk(payload, &usage)
+                    } else {
+                        payload
+                    };
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().data(out_payload)),
+                        st,
+                    ));
                 }
                 Some(MultiSseMsg::Done {
                     choice_idx,
                     prompt_idx,
                     completion_tokens,
                     cached_tokens,
+                    reasoning_tokens,
                     error,
                 }) => {
-                    st.total_completion += completion_tokens;
+                    if st.completion_by_choice.len() <= choice_idx {
+                        st.completion_by_choice.resize(choice_idx + 1, 0);
+                        st.reasoning_by_choice.resize(choice_idx + 1, 0);
+                    }
+                    st.completion_by_choice[choice_idx] =
+                        st.completion_by_choice[choice_idx].max(completion_tokens);
+                    st.reasoning_by_choice[choice_idx] =
+                        st.reasoning_by_choice[choice_idx].max(reasoning_tokens);
                     if let Some(slot) = st.cached_by_prompt.get_mut(prompt_idx)
                         && (error.is_none() || completion_tokens > 0 || cached_tokens > 0)
                     {
@@ -279,41 +173,45 @@ pub(crate) fn unfold_multi_sse(
                     if let Some(err) = error {
                         st.failed_choices.push((choice_idx, err));
                     }
-                    st.span.record_tokens(st.prompt_len, st.total_completion);
+                    let total_completion: usize = st.completion_by_choice.iter().sum();
+                    st.span.record_tokens(st.prompt_len, total_completion);
                 }
                 None => {
-                    st.span.record_tokens(st.prompt_len, st.total_completion);
+                    let total_completion: usize = st.completion_by_choice.iter().sum();
+                    st.span.record_tokens(st.prompt_len, total_completion);
                     st.guard
                         .metrics()
-                        .record_tokens(st.prompt_len, st.total_completion);
+                        .record_tokens(st.prompt_len, total_completion);
                     if st.failed_choices.is_empty() {
                         st.guard.mark_ok();
                     } else {
                         st.guard.mark_err();
                     }
-                    if let Some(ref u) = st.usage_meta {
-                        let total_cached = st
-                            .cached_by_prompt
-                            .iter()
-                            .copied()
-                            .flatten()
-                            .sum::<usize>()
-                            .min(st.prompt_len);
-                        let mut usage =
-                            Usage::with_cache(st.prompt_len, total_cached, st.total_completion);
-                        if let Some(ft) = st.first_payload_t {
+                    if let Some(ref u) = st.usage_meta
+                        && u.include_usage
+                        && !u.continuous_usage_stats
+                    {
+                        let timings = st.first_payload_t.map(|ft| {
                             let ttft_s = ft.duration_since(st.t_submit).as_secs_f64();
                             let decode_s = st
                                 .last_payload_t
                                 .map_or(0.0, |lt| lt.saturating_duration_since(ft).as_secs_f64());
-                            usage.timings = Some(crate::openai::openai_prompt::UsageTimings {
+                            crate::openai::openai_prompt::UsageTimings {
                                 queue_s: 0.0,
                                 prefill_s: ttft_s,
                                 decode_s,
                                 inference_s: ttft_s + decode_s,
                                 ttft_s,
-                            });
-                        }
+                            }
+                        });
+                        let usage = build_aggregated_usage(
+                            st.prompt_len,
+                            &st.cached_by_prompt,
+                            &st.completion_by_choice,
+                            &st.reasoning_by_choice,
+                            u,
+                            timings,
+                        );
                         let serialized = if u.is_completion {
                             serde_json::to_string(&CompletionResponse {
                                 id: u.req_id.clone(),
@@ -362,6 +260,7 @@ pub(crate) struct MultiChatMeta {
     pub(crate) include_usage: bool,
     pub(crate) continuous_usage_stats: bool,
     pub(crate) prompt_len: usize,
+    pub(crate) max_context: Option<usize>,
     pub(crate) parser_family: ParserFamily,
     pub(crate) implicit_thinking: bool,
     pub(crate) parse_reasoning: bool,
@@ -425,13 +324,25 @@ pub(crate) fn stream_multi_chat_sse(
             ),
         )
         .with_return_token_ids(meta.return_token_ids)
-        .with_continuous_usage_stats(meta.continuous_usage_stats);
+        .with_continuous_usage_stats(false);
         driver.defer_tool_error = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
+            let send_chunk = |p: String, comp: usize, cached: usize, reas: usize| {
+                tx_c.send(MultiSseMsg::Payload {
+                    payload: reindex_sse_chunk(p, choice_idx),
+                    choice_idx,
+                    prompt_idx: 0,
+                    completion_tokens: comp,
+                    cached_tokens: cached,
+                    reasoning_tokens: reas,
+                    attach_usage: true,
+                })
+                .is_ok()
+            };
             loop {
                 let step = tokio::select! {
                     biased;
@@ -461,11 +372,9 @@ pub(crate) fn stream_multi_chat_sse(
                             .and_then(MultiChoiceError::from_finish_reason)
                         {
                             error = Some(err);
+                            let reas = driver.reasoning_tokens();
                             for p in driver.finish_truncated_frames() {
-                                if tx_c
-                                    .send(MultiSseMsg::Payload(reindex_sse_chunk(p, choice_idx)))
-                                    .is_err()
-                                {
+                                if !send_chunk(p, completion_tokens, cached_tokens, reas) {
                                     return;
                                 }
                             }
@@ -474,7 +383,7 @@ pub(crate) fn stream_multi_chat_sse(
                         let lp = want_logprobs
                             .then(|| format_chat_token_logprob(&engine_c, &tok))
                             .flatten();
-                        for p in driver.push_token_with_stop(
+                        let frames = driver.push_token_with_stop(
                             &tok.text_delta,
                             tok.finish_reason,
                             tok.matched_stop.as_deref(),
@@ -483,11 +392,10 @@ pub(crate) fn stream_multi_chat_sse(
                             tok.completion_tokens,
                             lp,
                             Some(tok.token_id),
-                        ) {
-                            if tx_c
-                                .send(MultiSseMsg::Payload(reindex_sse_chunk(p, choice_idx)))
-                                .is_err()
-                            {
+                        );
+                        let reas = driver.reasoning_tokens();
+                        for p in frames {
+                            if !send_chunk(p, completion_tokens, cached_tokens, reas) {
                                 handle.cancel();
                                 return;
                             }
@@ -501,11 +409,9 @@ pub(crate) fn stream_multi_chat_sse(
                     }
                     Ok(None) => {
                         error = Some(MultiChoiceError::STREAM_EOF);
+                        let reas = driver.reasoning_tokens();
                         for p in driver.finish_truncated_frames() {
-                            if tx_c
-                                .send(MultiSseMsg::Payload(reindex_sse_chunk(p, choice_idx)))
-                                .is_err()
-                            {
+                            if !send_chunk(p, completion_tokens, cached_tokens, reas) {
                                 return;
                             }
                         }
@@ -514,11 +420,9 @@ pub(crate) fn stream_multi_chat_sse(
                     Err(()) => {
                         handle.cancel();
                         error = Some(MultiChoiceError::TIMEOUT);
+                        let reas = driver.reasoning_tokens();
                         for p in driver.finish_truncated_frames() {
-                            if tx_c
-                                .send(MultiSseMsg::Payload(reindex_sse_chunk(p, choice_idx)))
-                                .is_err()
-                            {
+                            if !send_chunk(p, completion_tokens, cached_tokens, reas) {
                                 return;
                             }
                         }
@@ -531,17 +435,22 @@ pub(crate) fn stream_multi_chat_sse(
                 prompt_idx: 0,
                 completion_tokens,
                 cached_tokens,
+                reasoning_tokens: driver.reasoning_tokens(),
                 error,
             });
         });
     }
     drop(tx);
-    let usage_meta = meta.include_usage.then_some(MultiUsageMeta {
-        req_id: meta.req_id,
-        model: meta.model,
-        created: meta.created,
-        is_completion: false,
-    });
+    let usage_meta =
+        (meta.include_usage || meta.continuous_usage_stats).then_some(MultiUsageMeta {
+            req_id: meta.req_id,
+            model: meta.model,
+            created: meta.created,
+            is_completion: false,
+            include_usage: meta.include_usage,
+            continuous_usage_stats: meta.continuous_usage_stats,
+            max_context: meta.max_context,
+        });
     unfold_multi_sse(
         rx,
         MultiSseCancelGuard(cancel_tx),
@@ -595,8 +504,6 @@ pub(crate) fn stream_multi_completion_sse(
         let want_logprobs = meta.want_logprobs;
         let return_token_ids = meta.return_token_ids;
         let return_tokens_as_token_ids = meta.return_tokens_as_token_ids;
-        let continuous_usage_stats = meta.continuous_usage_stats;
-        let prompt_len_total = meta.prompt_len;
         let echo_prefix = meta
             .echo_prefixes
             .get(prompt_idx)
@@ -657,7 +564,17 @@ pub(crate) fn stream_multi_completion_sse(
                                 usage: None,
                             };
                             if let Ok(p) = serde_json::to_string(&echo_chunk)
-                                && tx_c.send(MultiSseMsg::Payload(p)).is_err()
+                                && tx_c
+                                    .send(MultiSseMsg::Payload {
+                                        payload: p,
+                                        choice_idx,
+                                        prompt_idx,
+                                        completion_tokens: 0,
+                                        cached_tokens,
+                                        reasoning_tokens: 0,
+                                        attach_usage: false,
+                                    })
+                                    .is_err()
                             {
                                 handle.cancel();
                                 return;
@@ -688,16 +605,20 @@ pub(crate) fn stream_multi_completion_sse(
                                 token_ids,
                                 finish_reason: finish_str,
                             }],
-                            usage: continuous_usage_stats.then(|| {
-                                Usage::with_cache(
-                                    prompt_len_total,
-                                    cached_tokens,
-                                    completion_tokens,
-                                )
-                            }),
+                            usage: None,
                         };
                         if let Ok(p) = serde_json::to_string(&chunk)
-                            && tx_c.send(MultiSseMsg::Payload(p)).is_err()
+                            && tx_c
+                                .send(MultiSseMsg::Payload {
+                                    payload: p,
+                                    choice_idx,
+                                    prompt_idx,
+                                    completion_tokens,
+                                    cached_tokens,
+                                    reasoning_tokens: 0,
+                                    attach_usage: true,
+                                })
+                                .is_err()
                         {
                             handle.cancel();
                             return;
@@ -722,17 +643,22 @@ pub(crate) fn stream_multi_completion_sse(
                 prompt_idx,
                 completion_tokens,
                 cached_tokens,
+                reasoning_tokens: 0,
                 error,
             });
         });
     }
     drop(tx);
-    let usage_meta = meta.include_usage.then_some(MultiUsageMeta {
-        req_id: meta.req_id,
-        model: meta.model,
-        created: meta.created,
-        is_completion: true,
-    });
+    let usage_meta =
+        (meta.include_usage || meta.continuous_usage_stats).then_some(MultiUsageMeta {
+            req_id: meta.req_id,
+            model: meta.model,
+            created: meta.created,
+            is_completion: true,
+            include_usage: meta.include_usage,
+            continuous_usage_stats: meta.continuous_usage_stats,
+            max_context: None,
+        });
     unfold_multi_sse(
         rx,
         MultiSseCancelGuard(cancel_tx),

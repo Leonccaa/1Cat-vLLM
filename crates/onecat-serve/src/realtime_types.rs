@@ -632,3 +632,47 @@ pub fn validate_ws_protocol_api_key(headers: &axum::http::HeaderMap, expected: &
             })
         })
 }
+
+/// Realtime WebSocket error payload sent when graceful drain forces shutdown.
+pub(crate) fn ev_forced_shutdown() -> Value {
+    ev_error(
+        crate::shutdown_cut::SHUTDOWN_ERR_TYPE,
+        crate::shutdown_cut::SHUTDOWN_ERR_MSG,
+    )
+}
+
+/// Enforces `OpsState` lifecycle & admission guards per realtime generation turn:
+/// draining, engine liveness, sleep state, and `max_queue_depth` backpressure.
+pub(crate) fn admit_realtime_turn(
+    ops: &crate::ops_middleware::OpsState,
+) -> Result<crate::ops_middleware::InflightGuard, (&'static str, String)> {
+    if ops.is_draining() {
+        return Err((
+            "server_draining",
+            "Server is draining for shutdown; reconnect to another instance".to_string(),
+        ));
+    }
+    if !ops.is_engine_alive() {
+        return Err((
+            "engine_unavailable",
+            "Inference engine is unavailable".to_string(),
+        ));
+    }
+    if ops.is_sleeping() {
+        return Err((
+            "engine_sleeping",
+            "Engine is currently sleeping (GPU weights released); call POST /v1/wake to resume"
+                .to_string(),
+        ));
+    }
+    ops.try_acquire_slot().ok_or_else(|| {
+        ops.metrics.record_rejected_429();
+        (
+            "rate_limit_exceeded",
+            format!(
+                "Server overloaded: max_queue_depth ({}) reached",
+                ops.config.max_queue_depth
+            ),
+        )
+    })
+}

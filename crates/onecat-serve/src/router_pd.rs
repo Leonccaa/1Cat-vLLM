@@ -9,7 +9,6 @@
 // - Unified `/health`, `/ready`, `/metrics`, `/v1/1cat/status`, `/v1/models`, `/v1/messages/count_tokens`,
 //   `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, and `/tokenize`
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -290,36 +289,14 @@ async fn pd_router_ready_handler(State(state): State<Arc<PdDisaggRouter>>) -> Re
         .into_response()
 }
 
-async fn pd_router_metrics_handler(State(state): State<Arc<PdDisaggRouter>>) -> Response {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "onecat_pd_router_prefill_healthy {}\n\
-         onecat_pd_router_decode_healthy {}\n\
-         onecat_pd_router_requests_total {}",
-        state.prefill.healthy_worker_count(),
-        state.decode.healthy_worker_count(),
-        state.decode.requests_total().load(Ordering::Relaxed),
-    );
-    for (role, pool) in [("prefill", &state.prefill), ("decode", &state.decode)] {
-        for w in pool.workers() {
-            let _ = writeln!(
-                out,
-                "onecat_pd_router_worker_inflight{{role=\"{role}\",worker=\"{}\"}} {}\n\
-                 onecat_pd_router_worker_routed_total{{role=\"{role}\",worker=\"{}\"}} {}\n\
-                 onecat_pd_router_worker_prefix_hits_total{{role=\"{role}\",worker=\"{}\"}} {}\n\
-                 onecat_pd_router_worker_kv_usage_ratio{{role=\"{role}\",worker=\"{}\"}} {:.4}",
-                w.url,
-                w.in_flight(),
-                w.url,
-                w.total_routed(),
-                w.url,
-                w.prefix_hits(),
-                w.url,
-                w.kv_usage_ratio(),
-            );
-        }
+impl PdDisaggRouter {
+    pub fn render_prometheus(&self) -> String {
+        crate::router::render_pd_router_prometheus(&self.prefill, &self.decode)
     }
+}
+
+async fn pd_router_metrics_handler(State(state): State<Arc<PdDisaggRouter>>) -> Response {
+    let out = state.render_prometheus();
     let mut resp = (StatusCode::OK, out).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -470,7 +447,7 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/v1/chat/completions".to_string());
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
     let max_body = state.config.max_body_bytes.max(1024);
     let body_bytes: Bytes = match axum::body::to_bytes(req.into_body(), max_body).await {
         Ok(b) => b,
@@ -481,6 +458,16 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
                 format!("failed to read request body: {e}"),
             );
         }
+    };
+    let is_anthropic = path_q.starts_with("/v1/messages");
+    let body_bytes = match crate::gzip_body::decompress_bytes_if_gzip(
+        &mut headers,
+        body_bytes,
+        max_body,
+        is_anthropic,
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
     };
 
     let plan = if is_inference {

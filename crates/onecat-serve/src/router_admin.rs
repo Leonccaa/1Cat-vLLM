@@ -348,27 +348,81 @@ impl PrefixAwareRouter {
             self.requests_total.load(Ordering::Relaxed),
             self.rejected_503.load(Ordering::Relaxed),
         );
-        for w in &snapshot {
+        let escaped: Vec<(&Arc<WorkerSlot>, String)> = snapshot
+            .iter()
+            .map(|w| (w, crate::metrics_spec::escape_prom_label(&w.url)))
+            .collect();
+
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_inflight Current in-flight requests routed to each worker.\n\
+             # TYPE onecat_router_worker_inflight gauge"
+        );
+        for (w, lbl) in &escaped {
             let _ = writeln!(
                 out,
-                "onecat_router_worker_inflight{{worker=\"{}\"}} {}\n\
-                 onecat_router_worker_routed_total{{worker=\"{}\"}} {}\n\
-                 onecat_router_worker_prefix_hits_total{{worker=\"{}\"}} {}\n\
-                 onecat_router_worker_kv_usage_ratio{{worker=\"{}\"}} {:.4}\n\
-                 onecat_router_worker_waiting_requests{{worker=\"{}\"}} {}\n\
-                 onecat_router_worker_running_requests{{worker=\"{}\"}} {}",
-                w.url,
-                w.in_flight(),
-                w.url,
-                w.total_routed(),
-                w.url,
-                w.prefix_hits(),
-                w.url,
-                w.kv_usage_ratio(),
-                w.url,
-                w.waiting_requests(),
-                w.url,
-                w.running_requests(),
+                "onecat_router_worker_inflight{{worker=\"{lbl}\"}} {}",
+                w.in_flight()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_routed_total Total requests routed to each worker.\n\
+             # TYPE onecat_router_worker_routed_total counter"
+        );
+        for (w, lbl) in &escaped {
+            let _ = writeln!(
+                out,
+                "onecat_router_worker_routed_total{{worker=\"{lbl}\"}} {}",
+                w.total_routed()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_prefix_hits_total Total radix-prefix cache hits on each worker.\n\
+             # TYPE onecat_router_worker_prefix_hits_total counter"
+        );
+        for (w, lbl) in &escaped {
+            let _ = writeln!(
+                out,
+                "onecat_router_worker_prefix_hits_total{{worker=\"{lbl}\"}} {}",
+                w.prefix_hits()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_kv_usage_ratio Reported KV-cache occupancy ratio (0.0-1.0) per worker.\n\
+             # TYPE onecat_router_worker_kv_usage_ratio gauge"
+        );
+        for (w, lbl) in &escaped {
+            let _ = writeln!(
+                out,
+                "onecat_router_worker_kv_usage_ratio{{worker=\"{lbl}\"}} {:.4}",
+                w.kv_usage_ratio()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_waiting_requests Reported waiting requests queued on each worker.\n\
+             # TYPE onecat_router_worker_waiting_requests gauge"
+        );
+        for (w, lbl) in &escaped {
+            let _ = writeln!(
+                out,
+                "onecat_router_worker_waiting_requests{{worker=\"{lbl}\"}} {}",
+                w.waiting_requests()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP onecat_router_worker_running_requests Reported actively running requests on each worker.\n\
+             # TYPE onecat_router_worker_running_requests gauge"
+        );
+        for (w, lbl) in &escaped {
+            let _ = writeln!(
+                out,
+                "onecat_router_worker_running_requests{{worker=\"{lbl}\"}} {}",
+                w.running_requests()
             );
         }
         out
@@ -410,6 +464,85 @@ impl PrefixAwareRouter {
             }
         }
     }
+}
+
+/// Renders Prometheus exposition metrics for a PD disaggregated router grouped by metric family.
+pub(crate) fn render_pd_router_prometheus(
+    prefill: &PrefixAwareRouter,
+    decode: &PrefixAwareRouter,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "# HELP onecat_pd_router_prefill_healthy Number of healthy prefill backend workers.\n\
+         # TYPE onecat_pd_router_prefill_healthy gauge\n\
+         onecat_pd_router_prefill_healthy {}\n\
+         # HELP onecat_pd_router_decode_healthy Number of healthy decode backend workers.\n\
+         # TYPE onecat_pd_router_decode_healthy gauge\n\
+         onecat_pd_router_decode_healthy {}\n\
+         # HELP onecat_pd_router_requests_total Total proxied PD router requests.\n\
+         # TYPE onecat_pd_router_requests_total counter\n\
+         onecat_pd_router_requests_total {}",
+        prefill.healthy_worker_count(),
+        decode.healthy_worker_count(),
+        decode.requests_total().load(Ordering::Relaxed),
+    );
+    let mut rows: Vec<(&'static str, Arc<WorkerSlot>, String)> = Vec::new();
+    for (role, pool) in [("prefill", prefill), ("decode", decode)] {
+        for w in pool.workers() {
+            let lbl = crate::metrics_spec::escape_prom_label(&w.url);
+            rows.push((role, w, lbl));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP onecat_pd_router_worker_inflight Current in-flight requests on each PD worker.\n\
+         # TYPE onecat_pd_router_worker_inflight gauge"
+    );
+    for (role, w, lbl) in &rows {
+        let _ = writeln!(
+            out,
+            "onecat_pd_router_worker_inflight{{role=\"{role}\",worker=\"{lbl}\"}} {}",
+            w.in_flight()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP onecat_pd_router_worker_routed_total Total requests routed to each PD worker.\n\
+         # TYPE onecat_pd_router_worker_routed_total counter"
+    );
+    for (role, w, lbl) in &rows {
+        let _ = writeln!(
+            out,
+            "onecat_pd_router_worker_routed_total{{role=\"{role}\",worker=\"{lbl}\"}} {}",
+            w.total_routed()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP onecat_pd_router_worker_prefix_hits_total Total radix-prefix cache hits on each PD worker.\n\
+         # TYPE onecat_pd_router_worker_prefix_hits_total counter"
+    );
+    for (role, w, lbl) in &rows {
+        let _ = writeln!(
+            out,
+            "onecat_pd_router_worker_prefix_hits_total{{role=\"{role}\",worker=\"{lbl}\"}} {}",
+            w.prefix_hits()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP onecat_pd_router_worker_kv_usage_ratio Reported KV-cache occupancy ratio (0.0-1.0) per PD worker.\n\
+         # TYPE onecat_pd_router_worker_kv_usage_ratio gauge"
+    );
+    for (role, w, lbl) in &rows {
+        let _ = writeln!(
+            out,
+            "onecat_pd_router_worker_kv_usage_ratio{{role=\"{role}\",worker=\"{lbl}\"}} {:.4}",
+            w.kv_usage_ratio()
+        );
+    }
+    out
 }
 
 /// Launches the prefix-aware DP router with background health checks and graceful shutdown.
