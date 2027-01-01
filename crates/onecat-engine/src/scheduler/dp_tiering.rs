@@ -12,11 +12,17 @@ use onecat_ops::{CompiledKvTransfer, OnecatKvTransferKind};
 
 use super::dp_coordinator::DpLockstepScheduler;
 use super::dp_policy::vision_salted_prefix_tokens;
+use super::dp_recovery::PendingL2Commit;
 
 /// Estimated fixed per-prefix state snapshot bytes (compact hybrid SWA/SSM boundary).
 const EST_STATE_SNAP_BYTES: usize = 6 * 1024 * 1024;
 /// Estimated compressed KV payload bytes per token stored in L2/L3 snapshots.
-const EST_KV_BYTES_PER_TOKEN: usize = 512;
+/// Actual Gaudi2 C2+Engram L2 snapshot stores 1,040 B/token (`720 B` btab + `320 B` idx_k);
+/// `1,152 B/token` (+10.8% headroom) guarantees Rust spills/evicts to L3 slightly before C++.
+const EST_KV_BYTES_PER_TOKEN: usize = 1152;
+/// Maximum single L2 snapshot size admitted to the Host L2 directory (matches backend per-DP
+/// transfer SHM half-capacity `1,280 MiB` minus safety margin; covers full 1M-token prompts).
+const MAX_SINGLE_L2_SNAP_BYTES: usize = 1_260 * 1024 * 1024;
 /// Maximum tokens past an aligned KV block boundary for which a 256-entry sliding state
 /// ring still retains the exact 128-token prefix window `[aligned - 128 .. aligned - 1]`.
 pub(super) const STATE_RING_ANCHOR_MAX_TAIL: usize = 128;
@@ -200,6 +206,15 @@ impl DpHostL2Dir {
         self.used_blocks = self.used_blocks.saturating_add(num_blocks);
         self.lru.push_back((hash, tick));
         spilled
+    }
+
+    pub(super) fn remove(&mut self, hash: u64) -> bool {
+        let Some(ev) = self.entries.remove(&hash) else {
+            return false;
+        };
+        self.used_bytes = self.used_bytes.saturating_sub(ev.bytes);
+        self.used_blocks = self.used_blocks.saturating_sub(ev.num_blocks);
+        true
     }
 
     #[inline]
@@ -488,13 +503,16 @@ impl DpLockstepScheduler {
             dst_pages: dst_pages.clone(),
             pd_params: [0; 3],
         });
-        self.partitions[target_dp]
-            .kv_pool
-            .commit_prefix_blocks(seq_id, &prompt_tokens[..tier_tokens]);
-        self.dp_anchors[target_dp].insert(tip_hash, dst_pages);
-        self.prefix_dir
-            .record_resident(target_dp, &block_hashes[..count]);
-        self.prefix_dir.pin_prefix(target_dp, tip_hash);
+        // Defer Radix/Anchor commitment until `L2_TO_L1` succeeds on the backend so a cache miss
+        // can rewind cleanly without leaving uninitialized pages in `PagedKvPool::radix`.
+        self.pending_l2_commits.push(PendingL2Commit {
+            dp: target_dp,
+            seq_id,
+            tier_tokens,
+            tip_hash,
+            block_hashes: block_hashes[..count].to_vec(),
+            dst_pages,
+        });
         (tier_tokens, Some(tip_hash))
     }
 
@@ -614,6 +632,9 @@ impl DpLockstepScheduler {
         let n_blocks = src_pages.len();
         let snap_bytes = self.estimate_snapshot_bytes(n_blocks);
         self.prefix_dir.mark_l2_mirrored(dp, tip_hash);
+        if snap_bytes > MAX_SINGLE_L2_SNAP_BYTES {
+            return;
+        }
         if self.l2_dir.is_enabled() {
             let spilled = self.l2_dir.insert(tip_hash, n_blocks, snap_bytes);
             for old_h in spilled {

@@ -23,6 +23,7 @@ use super::detokenizer::SeqDetokState;
 use super::dp_policy::{
     DpRollingWindow, DpSotaPolicyConfig, min_decode_quantum_for, vision_salted_prefix_tokens,
 };
+use super::dp_recovery::PendingL2Commit;
 use super::dp_tiering::{DpAnchorCache, DpHostL2Dir, STATE_RING_ANCHOR_MAX_TAIL};
 use super::policy::SchedulerPhase;
 
@@ -136,6 +137,7 @@ pub struct DpLockstepScheduler {
     pub(super) pd_pending_prefills: HashMap<u64, super::dp_pd::PendingCompiledPdPrefill>,
     pub(super) completed_pd_prefills: Vec<super::dp_pd::CompletedCompiledPdPrefill>,
     pub(super) pending_kv_transfers: Vec<CompiledKvTransfer>,
+    pub(super) pending_l2_commits: Vec<PendingL2Commit>,
     pub(super) next_step_id: u64,
     pub(super) decode_quantum_steps: u32,
     pub(super) consec_prefill_steps: u32,
@@ -189,7 +191,11 @@ impl DpLockstepScheduler {
         routing.migrate_enabled = cfg.topology.dp_kv_migrate;
         routing.migrate_min_tokens = cfg.topology.dp_kv_migrate_min_tokens;
         let prefix_dir = DpPrefixDirectory::new(routing);
-        let l2_bytes = cfg.sota.l2_host_kv_gib.saturating_mul(1024 * 1024 * 1024);
+        let l2_bytes = if cfg.sota.l2_host_kv_bytes > 0 {
+            cfg.sota.l2_host_kv_bytes
+        } else {
+            cfg.sota.l2_host_kv_gib.saturating_mul(1024 * 1024 * 1024)
+        };
         let l2_dir = DpHostL2Dir::new(l2_bytes);
         let l3_bytes = if cfg.topology.l3_nvme_gb > 0.0 {
             (cfg.topology.l3_nvme_gb as f64 * 1024.0 * 1024.0 * 1024.0) as usize
@@ -211,6 +217,7 @@ impl DpLockstepScheduler {
             pd_pending_prefills: HashMap::new(),
             completed_pd_prefills: Vec::new(),
             pending_kv_transfers: Vec::new(),
+            pending_l2_commits: Vec::new(),
             next_step_id: 1,
             decode_quantum_steps: 0,
             consec_prefill_steps: 0,
@@ -292,6 +299,7 @@ impl DpLockstepScheduler {
         for seq_id in ids {
             self.release_seq(seq_id, false);
         }
+        self.pending_l2_commits.clear();
         self.pd_abort_pending_prefills("compiled scheduler aborted");
         self.phase = SchedulerPhase::Idle;
     }
