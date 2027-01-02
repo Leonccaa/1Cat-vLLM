@@ -14,10 +14,10 @@ use crate::scheduler::prefix::{
 };
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
-pub(super) const BLOCK: usize = 16;
+pub(in crate::scheduler) const BLOCK: usize = 16;
 
 /// The token that ends a turn. It closes every history, as `<|user|>` of a GLM prompt does.
-pub(super) const EOS: i32 = 1;
+pub(in crate::scheduler) const EOS: i32 = 1;
 
 pub(super) fn tokenizer() -> Tokenizer {
     let json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"t0":0,"t7":7},"unk_token":"t0"}}"#;
@@ -34,7 +34,7 @@ pub(super) fn scheduler(slots: usize) -> ContinuousScheduler {
         )
 }
 
-pub(super) fn text(seed: usize, len: usize) -> Vec<i32> {
+pub(in crate::scheduler) fn text(seed: usize, len: usize) -> Vec<i32> {
     (0..len)
         .map(|i| (seed * 100_003 + i * 31 + 2) as i32)
         .collect()
@@ -96,14 +96,14 @@ pub(super) fn run_with(
 }
 
 /// The first turn of a chat behind a system prompt.
-pub(super) fn first_turn(system: usize) -> TurnStart {
+pub(in crate::scheduler) fn first_turn(system: usize) -> TurnStart {
     TurnStart {
         tokens: system,
         after_answer: false,
     }
 }
 
-pub(super) fn run_turn(
+pub(in crate::scheduler) fn run_turn(
     sched: &mut ContinuousScheduler,
     id: &mut u64,
     prompt: &[i32],
@@ -565,9 +565,9 @@ fn a_tail_checkpoint_is_planned_only_for_a_small_pool_with_a_host_tier() {
             periodic_checkpoints: periodic,
             split_checkpoints: SharedCheckpoints::new(splits, None, &[]),
         };
-        let before = plan.checkpoint_targets.len();
-        sched.plan_tail_checkpoint(prompt.len(), &mut plan);
-        plan.checkpoint_targets.len() - before
+        let before = plan.periodic_checkpoints.len();
+        sched.plan_tail_checkpoint(&request(1, &prompt, &[], None).0, &mut plan);
+        plan.periodic_checkpoints.len() - before
     };
     assert_eq!(targets(3, 11), 1);
     assert_eq!(targets(3, 0), 0);

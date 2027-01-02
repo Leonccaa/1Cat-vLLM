@@ -117,7 +117,8 @@ pub enum HybridStateKind {
 /// - `Superseded`: Obsolete linear-continuation parent turn snapshots (SGLang
 ///   `--hybrid-cache-checkpoints-level 2` / Issue #20144 semantics): still reusable on retry
 ///   while free slots exist, but reclaimed FIRST under slot pressure before evicting any
-///   `Periodic` or active `Endpoint` checkpoint.
+///   `Periodic` or active `Endpoint` checkpoint. Also the rank of a spare checkpoint, one that
+///   saves few tokens beside another one of its prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointTier {
     Endpoint,

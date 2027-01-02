@@ -1188,7 +1188,7 @@ impl ContinuousScheduler {
             };
             let resumed = !preempted_generated_tokens.is_empty();
             self.plan_turn_start(&req, &mut plan, resumed, self.policy.pp_stages() <= 1);
-            self.plan_tail_checkpoint(req.prompt_tokens.len(), &mut plan);
+            self.plan_tail_checkpoint(&req, &mut plan);
             if is_readmit {
                 self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
             }

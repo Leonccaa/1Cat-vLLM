@@ -79,15 +79,7 @@ impl ContinuousScheduler {
             .iter()
             .copied()
             .filter(|&t| t > start && t <= end && t.is_multiple_of(bs))
-            .map(|t| {
-                let periodic = seq.periodic_checkpoints.binary_search(&t).is_ok();
-                let tier = if periodic {
-                    CheckpointTier::Periodic
-                } else {
-                    CheckpointTier::Endpoint
-                };
-                (t, tier)
-            })
+            .map(|t| (t, seq.split_checkpoints.tier(&seq.periodic_checkpoints, t)))
             .collect();
         for (t, tier) in targets {
             let seq = &self.running[seq_idx];

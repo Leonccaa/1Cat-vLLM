@@ -419,6 +419,9 @@ impl ContinuousScheduler {
         boundary_hash: u64,
         restore_pin: &mut Option<u64>,
     ) -> (Option<i32>, CheckpointTier) {
+        if tier == CheckpointTier::Superseded {
+            return (self.alloc_spare_checkpoint(), tier);
+        }
         let predecessor = self.replaced_checkpoint(seq_idx, end_len, tier);
         // With a host tier a periodic checkpoint need not give way to the states on the GPU: one of
         // them moves to the host instead.
@@ -520,7 +523,7 @@ impl ContinuousScheduler {
 
 #[cfg(test)]
 #[path = "turn_start_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "turn_start_picture_tests.rs"]

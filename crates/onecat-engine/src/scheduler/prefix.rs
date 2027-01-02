@@ -1282,15 +1282,10 @@ impl ContinuousScheduler {
         {
             return;
         }
-        let tier = if self.running[seq_idx]
-            .periodic_checkpoints
-            .binary_search(&end_len)
-            .is_ok()
-        {
-            CheckpointTier::Periodic
-        } else {
-            CheckpointTier::Endpoint
-        };
+        let seq = &self.running[seq_idx];
+        let tier = seq
+            .split_checkpoints
+            .tier(&seq.periodic_checkpoints, end_len);
         let seq_id = self.running[seq_idx].req.id;
         let src_gdn_slot = self.running[seq_idx].gdn_slot;
         let Some(boundary_hash) = self.checkpoint_hash(&self.running[seq_idx].req, end_len) else {
@@ -1389,7 +1384,10 @@ impl ContinuousScheduler {
         if turn_end {
             hc.note_turn_end(boundary_hash);
         }
-        if tier == CheckpointTier::Endpoint && !is_fork {
+        let ends_prompt = tier == CheckpointTier::Endpoint
+            || (tier == CheckpointTier::Superseded
+                && checkpoint_targets.last() == Some(&token_count));
+        if ends_prompt && !is_fork {
             if let Some(parent) = parent_hash {
                 hc.mark_parent_extended(parent, boundary_hash);
             }

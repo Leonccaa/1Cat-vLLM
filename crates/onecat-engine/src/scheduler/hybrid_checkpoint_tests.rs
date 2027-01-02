@@ -197,13 +197,13 @@ fn rsi0040_128k_prefill_lane_and_main_path_mid_edit_hits_without_self_eviction()
     let cold = run_hybrid_req(&mut sched_lane, 1, doc_128k.clone(), true, &tok);
     assert_eq!(cold.cached_tokens, 0);
     assert_eq!(
-        cold.saves, 16,
-        "128K prompt must fit cleanly in 16 slots (zero self-eviction)"
+        cold.saves, 17,
+        "128K prompt must fit cleanly in 16 slots and a spare one (zero self-eviction)"
     );
-    assert_eq!(sched_lane.hybrid_cache.as_ref().unwrap().len(), 16);
+    assert_eq!(sched_lane.hybrid_cache.as_ref().unwrap().len(), 17);
     assert_eq!(
         sched_lane.hybrid_cache.as_ref().unwrap().free_gdn_slots(),
-        48
+        47
     );
     assert!(
         cold.save_slots
@@ -258,7 +258,7 @@ fn rsi0040_128k_prefill_lane_and_main_path_mid_edit_hits_without_self_eviction()
     let mut sched_main = new_hybrid_sched(24_000, 4, 64, false);
     let cold_main = run_hybrid_req(&mut sched_main, 10, doc_128k.clone(), false, &tok);
     assert_eq!(cold_main.cached_tokens, 0);
-    assert_eq!(cold_main.saves, 16);
+    assert_eq!(cold_main.saves, 17);
     assert_eq!(
         cold_main.main_steps, 33,
         "Main Path 4096-token chunks must not be chopped by 8K checkpoint grid"
@@ -290,11 +290,12 @@ fn rsi0040_four_128k_docs_coexist_and_ancestor_lru_keeps_hot_doc_midpoints_warm(
     let mut sched = new_hybrid_sched(45_000, 4, 64, true);
     let docs: Vec<Vec<i32>> = (1..=5).map(|s| make_doc(s, 131_072)).collect();
 
-    // Load 4 distinct 128K documents: 4 * 16 = 64 GDN slots (exact full pool, zero evictions).
+    // Load 4 distinct 128K documents: 4 * 16 = 64 GDN slots (exact full pool). Each also saves a
+    // spare state while there is room, and only those give way to the others.
     for (i, doc) in docs[..4].iter().enumerate() {
         let rep = run_hybrid_req(&mut sched, (i + 1) as u64, doc.clone(), true, &tok);
         assert_eq!(rep.cached_tokens, 0);
-        assert_eq!(rep.saves, 16);
+        assert_eq!(rep.saves, 17);
     }
     assert_eq!(sched.hybrid_cache.as_ref().unwrap().len(), 64);
     assert_eq!(sched.hybrid_cache.as_ref().unwrap().free_gdn_slots(), 0);

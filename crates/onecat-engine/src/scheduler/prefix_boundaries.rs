@@ -23,6 +23,10 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
 pub(super) const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
+/// Least distance of the spare checkpoint of a long prompt from its end: a question of that length
+/// behind a document leaves it usable.
+const END_CHECKPOINT_TOKENS: usize = 1_024;
+
 /// State pools with fewer slots than this hold hardly more than the ends of the running chats.
 pub(crate) const SMALL_STATE_POOL_SLOTS: usize = 8;
 
@@ -66,6 +70,37 @@ pub(crate) fn add_tail_boundary(
         let pos = periodic.partition_point(|&t| t < at);
         periodic.insert(pos, at);
     }
+}
+
+/// Where the last pass of a long prompt with these checkpoint `targets` can start so that a question
+/// of [`END_CHECKPOINT_TOKENS`] at its end lies in it, and the passes from the target before to the
+/// end stay as many: there, or further back if the last pass reads more anyway.
+pub(crate) fn last_pass_boundary(
+    targets: &[usize],
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    chunk: usize,
+    interval: usize,
+) -> Option<usize> {
+    let (&end, before) = targets.split_last()?;
+    // Without a state at the end of the prompt, the last one is the start of a short open turn.
+    let ends_prompt = end + 3 * block_size >= prompt_len;
+    if interval == 0 || chunk == 0 || block_size == 0 || prompt_len <= interval || !ends_prompt {
+        return None;
+    }
+    let before = before
+        .last()
+        .map_or(cached_tokens, |&t| t.max(cached_tokens));
+    let left = end.saturating_sub(before);
+    if left <= chunk {
+        return None;
+    }
+    // Tokens in the last pass, if all before it are full: of the whole stretch, and of the wanted one.
+    let in_last_pass = |tokens: usize| (tokens - 1) % chunk + 1;
+    let tail = END_CHECKPOINT_TOKENS
+        + in_last_pass(left).saturating_sub(in_last_pass(END_CHECKPOINT_TOKENS));
+    (left >= tail + END_CHECKPOINT_TOKENS).then(|| (end - tail) / block_size * block_size)
 }
 
 /// Returns the block-aligned turn-end boundary strictly before `replay` when a prompt ends
@@ -322,6 +357,9 @@ pub(crate) struct SharedCheckpoints {
     forks: Vec<usize>,
     /// Where the last message ends, if a state is saved there in place of one at the prompt's end.
     turn_end: Option<usize>,
+    /// A state shortly before or behind another one of the prompt. It never costs one that may still
+    /// be asked for its place, and gives way to all of them.
+    spare: Option<usize>,
 }
 
 impl SharedCheckpoints {
@@ -330,11 +368,20 @@ impl SharedCheckpoints {
         let turn_end = turn_end.filter(|t| planned.contains(t) && !detected.contains(t));
         let mut forks = planned;
         forks.retain(|&t| Some(t) != turn_end);
-        Self { forks, turn_end }
+        Self {
+            forks,
+            turn_end,
+            spare: None,
+        }
+    }
+
+    pub(super) fn set_spare(&mut self, at: usize) {
+        self.spare = Some(at);
     }
 
     pub(super) fn add_fork(&mut self, at: usize) {
         self.turn_end = self.turn_end.filter(|&t| t != at);
+        self.spare = self.spare.filter(|&t| t != at);
         if let Err(place) = self.forks.binary_search(&at) {
             self.forks.insert(place, at);
         }
@@ -344,6 +391,17 @@ impl SharedCheckpoints {
     pub(super) fn retain(&mut self, keep: impl Fn(&usize) -> bool) {
         self.forks.retain(&keep);
         self.turn_end = self.turn_end.filter(&keep);
+    }
+
+    /// The rank of the state saved at `at`, one of `periodic` or not.
+    pub(super) fn tier(&self, periodic: &[usize], at: usize) -> CheckpointTier {
+        if self.spare == Some(at) {
+            CheckpointTier::Superseded
+        } else if periodic.binary_search(&at).is_ok() {
+            CheckpointTier::Periodic
+        } else {
+            CheckpointTier::Endpoint
+        }
     }
 
     pub(super) fn is_fork(&self, at: usize) -> bool {

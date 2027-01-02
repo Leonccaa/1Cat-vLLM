@@ -390,7 +390,9 @@ impl ContinuousScheduler {
             return false;
         }
         let j = &self.lane.jobs[chosen_idx];
-        if j.checkpoint_targets.binary_search(&end).is_err() {
+        let spare =
+            j.split_checkpoints.tier(&j.periodic_checkpoints, end) == CheckpointTier::Superseded;
+        if spare || j.checkpoint_targets.binary_search(&end).is_err() {
             return false;
         }
         let Some(bh) = self.checkpoint_hash(&j.req, end) else {
@@ -551,7 +553,7 @@ impl ContinuousScheduler {
             };
             let resumed = !entry.preempted_generated_tokens.is_empty();
             self.plan_turn_start(&entry.req, &mut pfx, resumed, false);
-            self.plan_tail_checkpoint(prompt_len, &mut pfx);
+            self.plan_tail_checkpoint(&entry.req, &mut pfx);
             let need_tokens = prompt_len.saturating_sub(pfx.cached_tokens);
             if pfx.cached_tokens >= prompt_len - 1
                 || self
@@ -714,11 +716,7 @@ impl ContinuousScheduler {
             let (should_save, src_gdn_slot, boundary_hash, tier) = {
                 let j = &self.lane.jobs[chosen_idx];
                 let hit_target = j.checkpoint_targets.binary_search(&end).is_ok();
-                let tier = if j.periodic_checkpoints.binary_search(&end).is_ok() {
-                    CheckpointTier::Periodic
-                } else {
-                    CheckpointTier::Endpoint
-                };
+                let tier = j.split_checkpoints.tier(&j.periodic_checkpoints, end);
                 let hash = if hit_target {
                     self.checkpoint_hash(&j.req, end)
                 } else {

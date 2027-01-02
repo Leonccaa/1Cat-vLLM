@@ -245,6 +245,11 @@ impl L2StateCache {
             || self.entries.values().any(|e| e.outdated)
     }
 
+    /// Slots that new states get without pushing out one that may still be asked for.
+    pub fn spare_slots(&self) -> usize {
+        self.free_slots.len() + self.entries.values().filter(|e| e.outdated).count()
+    }
+
     /// Marks a state as outdated: the next turn of its conversation has its own.
     pub fn outdate(&mut self, block_hash: u64) {
         if let Some(entry) = self.entries.get_mut(&block_hash) {
@@ -429,13 +434,16 @@ mod tests {
         // A long conversation's turn that its next one has outdated, beside a short one's newest.
         assert!(l2.takes_outdated(0x100));
         assert_eq!(demote(&mut l2, 0x100, 65_536, 1), None);
+        assert_eq!(l2.spare_slots(), 1);
         l2.outdate(0x100);
+        assert_eq!(l2.spare_slots(), 2, "one free, one outdated");
         assert_eq!(demote(&mut l2, 0x200, 4096, 2), None);
         // It would cost the most to compute again, and nobody will ask for it.
         assert!(l2.takes_outdated(0x300));
         assert_eq!(demote(&mut l2, 0x300, 4096, 3), Some((0x100, Some(0))));
         // Two are left that are needed: no other outdated one comes in.
         assert!(!l2.takes_outdated(0x400));
+        assert_eq!(l2.spare_slots(), 0);
         assert!(l2.takes_outdated(0x300), "it is there already");
         // Asked for again, it counts like any other.
         l2.outdate(0x300);
