@@ -34,9 +34,10 @@ pub struct CacheLayer {
     /// Null without scales.
     pub k_scales: DeviceMutPtr,
     pub v_scales: DeviceMutPtr,
-    /// Of the keys of one token.
+    /// Of the keys of one token, and as many of its values.
     pub token_bytes: usize,
-    pub heads: usize,
+    /// 32-bit words of scales that belong to the keys of one token, and as many to its values.
+    pub scale_words: usize,
     /// Its slots are those of the window's ring and not those of the pool.
     pub in_ring: bool,
 }
@@ -86,7 +87,7 @@ impl DraftTree {
             l.token_bytes > 0
                 && l.token_bytes.is_multiple_of(16)
                 && l.token_bytes <= 512
-                && l.heads <= 16
+                && l.scale_words <= 16
         };
         if steps < 2 || steps + 1 > MOST_ROWS || layers.is_empty() || !layers.iter().all(fits) {
             return Ok(None);
@@ -100,7 +101,7 @@ impl DraftTree {
             scales: if l.k_scales.is_null() {
                 0
             } else {
-                l.heads as i32
+                l.scale_words as i32
             },
             list: i32::from(l.in_ring),
             reserved: 0,
