@@ -45,26 +45,6 @@ constexpr int sum_tiles(int row_tiles, int warps, bool gated) {
   return cmin(row_tiles, (gated ? 32 : 84) / warps);
 }
 
-// Eight E2M1 weights in QPN2 order to four pairs in FP16, times their scale. A
-// nibble's sign has to stand four places above its three other bits: the even
-// nibbles get it moved up, the odd ones get the rest moved down.
-__device__ __forceinline__ void unpack8(uint32_t p, half2 scale,
-                                        uint32_t (&w)[4]) {
-  constexpr uint32_t kBits = 0x8E008E00u;
-  constexpr uint32_t kEvenSign = 0x40404040u;
-  constexpr uint32_t kOddSign = 0x80808080u;
-  const uint32_t up = p << 3;
-  const uint32_t down = p >> 3;
-  const uint32_t even = (up & kEvenSign) | (p & ~kEvenSign);
-  const uint32_t odd = (p & kOddSign) | (down & ~kOddSign);
-  const uint32_t v[4] = {(even << 9) & kBits, (odd << 8) & kBits,
-                         (even << 1) & kBits, odd & kBits};
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    w[i] = pack_h2_u32(__hmul2(*reinterpret_cast<const half2*>(&v[i]), scale));
-  }
-}
-
 // A block has `Units` units of S warps, a unit one output tile of 32 columns:
 // one column tile of the weight, or two (gate and up) if Gated. Warp s of a
 // unit takes every S-th group of 16 inputs. blockIdx.y counts slices of RT * 8
@@ -221,7 +201,7 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
         uint32_t w[C][4];
 #pragma unroll
         for (int c = 0; c < C; ++c) {
-          unpack8(h == 0 ? q[slot][c].x : high[c], sh[c], w[c]);
+          unpack_e2m1x8(h == 0 ? q[slot][c].x : high[c], sh[c], w[c]);
         }
         if (h == 0) {
           // The weights of kAhead steps later, into the registers just read.
@@ -491,6 +471,12 @@ OnecatStatus launch_nvfp4_rows(const uint8_t* codes, const uint8_t* scales,
   for (int i = 0; i < mo.num_outs; ++i) {
     out_bits |= reinterpret_cast<uintptr_t>(mo.outs[i]);
   }
+#if !defined(ONECAT_TARGET_SM75)
+  if (push_world == 0 && !fuse_silu_mul && nvfp4_tiles_take(n_out, m, k)) {
+    return launch_nvfp4_tiles(codes, scales, global_scale, a_fp16, mo, m, n_out,
+                              k, stream);
+  }
+#endif
   if (!covers(n_out / 32, m, fuse_silu_mul, push_world) || a_fp16 == nullptr ||
       (reinterpret_cast<uintptr_t>(a_fp16) & 15u) != 0u ||
       (out_bits & align_mask) != 0u || (n_out % 32) != 0 || (k % 128) != 0 ||

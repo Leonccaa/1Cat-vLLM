@@ -3,7 +3,7 @@
 // through onecat_dense_linear_ex, against FP64:
 //   - every value is right, whatever the number of rows;
 //   - where one kernel serves a range of row counts, a row has the same bits
-//     for all of them, and at any place among the others;
+//     for all of them, and for each count at any place among the others;
 //   - the K16 twin of a gated output holds the same bits;
 //   - nothing is written outside the outputs, and nothing is read past the end
 //     of the inputs (they end where their mapping ends).
@@ -50,7 +50,7 @@ struct Shape {
   std::vector<int> outs;  // widths
   int k;
   bool gated;
-  int same_from, same_to;  // row counts that give a row the same bits
+  int same_from, same_to;  // row counts that give a row the same bits, if any
 };
 
 // The exact sums over K and the sums of the magnitudes. The weights are decoded
@@ -143,10 +143,11 @@ void run(const Shape& shape, OnecatSession sess, std::mt19937_64& rng) {
   for (int n : shape.outs) n_out += n;
   const int n = shape.gated ? 2 * n_out : n_out;
   const int k = shape.k;
-  std::vector<int> rows = {9, 16, 17, 24, 25, 31, 33, 40, 41, 47, 48, 55, 56};
-  if (shape.same_to >= 64)
-    rows.insert(rows.end(), {57, 64, 65, 72, 100, 128, 130});
-  if (shape.same_to >= 512) rows.insert(rows.end(), {200, 511, 512});
+  // Without a gate these reach all ten blocks of nvfp4_tiles_sm70.cu.
+  const std::vector<int> rows = {
+      9,   10,  15,  16,  17,  24,  25,  31,  32,  33,  40,  41,  47,
+      48,  55,  56,  57,  64,  65,  72,  88,  96,  100, 112, 113, 128,
+      130, 139, 160, 192, 200, 256, 320, 384, 448, 511, 512};
   const int most = rows.back();
 
   const size_t words = static_cast<size_t>(n / 32) * (k / 16) * 32;
@@ -290,7 +291,8 @@ void run(const Shape& shape, OnecatSession sess, std::mt19937_64& rng) {
     return got;
   };
 
-  const std::vector<uint16_t> same = multiply(shape.same_to, a);
+  const std::vector<uint16_t> same =
+      shape.same_to > 0 ? multiply(shape.same_to, a) : std::vector<uint16_t>();
   for (int m : rows) {
     const std::vector<uint16_t> got = multiply(m, a);
     size_t wrong = 0;
@@ -316,23 +318,26 @@ void run(const Shape& shape, OnecatSession sess, std::mt19937_64& rng) {
   }
 
   // The same rows in the opposite order.
-  const int m = 47;
-  std::vector<half> turned(static_cast<size_t>(m) * k);
-  for (int r = 0; r < m; ++r) {
-    std::memcpy(&turned[static_cast<size_t>(r) * k],
-                &a[static_cast<size_t>(m - 1 - r) * k],
-                static_cast<size_t>(k) * 2);
-  }
-  const std::vector<uint16_t> got = multiply(m, turned);
-  size_t other = 0;
-  for (int r = 0; r < m; ++r) {
-    for (int c = 0; c < n_out; ++c) {
-      other += got[static_cast<size_t>(m - 1 - r) * n_out + c] !=
-               same[static_cast<size_t>(r) * n_out + c];
+  for (int m : {47, 64, 139, 200}) {
+    std::vector<half> turned(static_cast<size_t>(m) * k);
+    for (int r = 0; r < m; ++r) {
+      std::memcpy(&turned[static_cast<size_t>(r) * k],
+                  &a[static_cast<size_t>(m - 1 - r) * k],
+                  static_cast<size_t>(k) * 2);
     }
+    const std::vector<uint16_t> one_way = multiply(m, a);
+    const std::vector<uint16_t> got = multiply(m, turned);
+    size_t other = 0;
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n_out; ++c) {
+        other += got[static_cast<size_t>(m - 1 - r) * n_out + c] !=
+                 one_way[static_cast<size_t>(r) * n_out + c];
+      }
+    }
+    CHECK(other == 0,
+          "%s, %d rows: %zu values depend on the place of their row",
+          shape.name, m, other);
   }
-  CHECK(other == 0, "%s: %zu values depend on the place of their row",
-        shape.name, other);
   std::printf("%-46s %zu row counts\n", shape.name, rows.size());
 }
 
@@ -348,15 +353,19 @@ int main() {
   const Shape shapes[] = {
       {"gate and up", {4992}, 6656, true, 17, 512},
       {"gate and up, odd tiles, half a chunk", {4960}, 3456, true, 17, 512},
-      {"down projection", {6656}, 4992, false, 17, 128},
-      {"output projection of the attention", {6656}, 1024, false, 17, 128},
+      {"down projection", {6656}, 4992, false, 0, 0},
+      {"output projection of the attention", {6656}, 1024, false, 0, 0},
       {"query, gate, key and value",
        {1024, 1024, 128, 128},
        6656,
        false,
        17,
-       48},
-      {"160 column tiles", {5120}, 4352, false, 41, 56},
+       24},
+      {"one tile", {32}, 1920, false, 0, 0},
+      {"39 tiles", {1248}, 2560, false, 0, 0},
+      {"76 tiles, a chunk and an eighth", {1024, 1408}, 1152, false, 17, 24},
+      {"104 tiles", {3328}, 6656, false, 0, 0},
+      {"160 column tiles", {5120}, 4352, false, 0, 0},
   };
   for (const Shape& s : shapes) run(s, sess, rng);
   onecat_session_destroy(sess);
