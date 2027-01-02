@@ -8,8 +8,7 @@ use std::ops::RangeInclusive;
 use anyhow::Result;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{DeviceMutPtr, DevicePtr, HcPeerPool, OnecatHcPeerExchangeDesc, OnecatStream};
-
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::shared::Qwen4ExecView;
 use super::types::HcWeights;
