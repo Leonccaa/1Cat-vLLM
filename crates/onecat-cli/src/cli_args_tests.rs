@@ -636,6 +636,9 @@ fn mixed_load_quanta_parse_on_every_scheduler_command() {
         let set = scheduler_policy_of(command, &quanta).unwrap();
         assert_eq!(set.decode_yield_rounds, Some(16), "{command}");
         assert_eq!(set.prefill_burst_chunks, Some(4), "{command}");
+        assert!(default.gather_prompts, "{command}");
+        let at_once = scheduler_policy_of(command, &["--no-gather-prompts"]).unwrap();
+        assert!(!at_once.gather_prompts, "{command}");
     }
 }
 

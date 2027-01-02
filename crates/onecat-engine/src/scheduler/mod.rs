@@ -19,6 +19,7 @@ mod dp_preemption;
 mod dp_recovery;
 mod dp_step_builder;
 mod dp_tiering;
+mod gathering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -488,6 +489,7 @@ impl ContinuousScheduler {
             .set_conservativeness(cfg.schedule_conservativeness);
         self.policy
             .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
+        self.policy.gathering.set_enabled(cfg.gather_prompts);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
@@ -1249,6 +1251,7 @@ impl ContinuousScheduler {
                 )
                 .with_queued_at(enqueued_at)
             });
+            self.policy.gathering.arrived(enqueued_at);
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);

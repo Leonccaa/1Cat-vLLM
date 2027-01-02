@@ -378,6 +378,7 @@ pub(super) struct StepBudgetController {
     decode_time_us: u64,
     queue_wait_window: RollingLatencyWindow,
     itl_window: RollingLatencyWindow,
+    pub(super) gathering: super::gathering::Gathering,
 }
 
 impl Default for StepBudgetController {
@@ -403,6 +404,7 @@ impl Default for StepBudgetController {
             decode_time_us: 0,
             queue_wait_window: RollingLatencyWindow::default(),
             itl_window: RollingLatencyWindow::default(),
+            gathering: super::gathering::Gathering::default(),
         }
     }
 }
@@ -606,7 +608,7 @@ impl StepBudgetController {
             self.decode_due = coalesce;
             return coalesce;
         }
-        std::mem::take(&mut self.decode_due)
+        std::mem::take(&mut self.decode_due) || self.gathering.waits(running, configured_chunk, now)
     }
 
     fn should_coalesce_in_decode_pp(
@@ -897,6 +899,7 @@ impl ContinuousScheduler {
         if tokens < 128 || !seconds.is_finite() || seconds <= 0.0 {
             return;
         }
+        self.policy.gathering.observe_pass(tokens, seconds);
         let cost = seconds / tokens as f64;
         let is_full_step = tokens >= 1024;
         match (

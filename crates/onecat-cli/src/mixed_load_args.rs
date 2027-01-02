@@ -18,4 +18,9 @@ pub(crate) struct MixedLoadArgs {
     /// Needs --pp > 1.
     #[arg(long)]
     pub(crate) prefill_burst_chunks: Option<usize>,
+    /// Compute every prompt at once. Otherwise short prompts wait up to 150 ms for each other while
+    /// many answers are written, if prompts come so often that fewer passes make up for it. Without
+    /// --pp only, where the quanta above do that.
+    #[arg(long)]
+    pub(crate) no_gather_prompts: bool,
 }

@@ -128,6 +128,7 @@ impl SchedulerCliArgs {
             )?,
             decode_yield_rounds: self.mixed_load.decode_yield_rounds,
             prefill_burst_chunks: self.mixed_load.prefill_burst_chunks,
+            gather_prompts: !self.mixed_load.no_gather_prompts,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,

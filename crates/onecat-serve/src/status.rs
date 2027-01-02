@@ -220,6 +220,7 @@ pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConf
         "short_prompt_chunking": cfg.short_prompt_chunking,
         "decode_yield_rounds": cfg.decode_yield_rounds,
         "prefill_burst_chunks": cfg.prefill_burst_chunks,
+        "gather_prompts": cfg.gather_prompts,
         "prefill_time_share_pct": sc.prefill_time_share_pct,
         "decode_time_share_pct": sc.decode_time_share_pct,
         "prefill_yields": sc.prefill_yields,
