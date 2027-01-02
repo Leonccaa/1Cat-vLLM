@@ -8,9 +8,9 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_weights::{MuseGlimmerPackMeta, WeightArena};
 
-use crate::LinearWeight;
 use crate::blocks::PagedKvArena;
 use crate::blocks::dflash2::DFlash2Rope;
+use onecat_weights::LinearWeight;
 
 /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
 /// descending) for a given decode batch bucket:

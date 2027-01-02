@@ -12,11 +12,13 @@
 //   - Drop CLS -> 2x2 merged [N, 4096] -> proj_in -> GELU -> proj_out [N, 2304]
 // Strictly zero `unsafe`, zero `.unwrap()/.expect()`.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, OnecatVisionLayerNormDesc,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, OnecatVisionLayerNormDesc,
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, Session,
 };
 use onecat_weights::{WeightArena, f16_to_f32, f32_to_f16};
@@ -136,12 +138,12 @@ impl Inkling2VisionTower {
                 3 * patch_size * patch_size
             );
         }
-        let patch_embed = VisionLinear {
-            weight: DevicePtr::from_raw(pe_ptr),
-            bias: None,
-            out_features: hidden_size as i32,
-            in_features: patch_dim as i32,
-        };
+        let patch_embed = VisionLinear::fp16(
+            DevicePtr::from_raw(pe_ptr),
+            None,
+            hidden_size as i32,
+            patch_dim as i32,
+        );
 
         let (pos_meta, pos_ptr) = arena.get(&format!("{bb}.embeddings.position_embedding"))?;
         let num_pos = pos_meta.shape[0] as usize;
@@ -379,6 +381,8 @@ impl Inkling2VisionTower {
         let total_seq = seq_cursor as usize;
         let total_patches = patch_indices.len();
 
+        // The tower's layers are FP16 (`bind_lin`), which need no dequantization workspace.
+        let no_workspace = DeviceView::of(Arc::new(sess.alloc_buffer(0)?));
         let d_pixels = sess.alloc_buffer(pixels_f16.len() * 2)?;
         d_pixels.copy_from_host_slice(&pixels_f16, stream)?;
         let d_patch_emb = sess.alloc_buffer(total_patches * h * 2)?;
@@ -388,6 +392,7 @@ impl Inkling2VisionTower {
             DeviceMutPtr::from_buf(&d_patch_emb),
             total_patches as i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
 
@@ -460,6 +465,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_q),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             blk.k_proj.forward(
@@ -468,6 +474,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_k),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             blk.v_proj.forward(
@@ -476,6 +483,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_v),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_vision::rope_2d_fp16(
@@ -512,6 +520,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_proj),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_vision::layerscale_add_fp16(
@@ -543,6 +552,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_mlp),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_vision::gelu_fp16(
@@ -557,6 +567,7 @@ impl Inkling2VisionTower {
                 DeviceMutPtr::from_buf(&d_proj),
                 total_seq as i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_vision::layerscale_add_fp16(
@@ -585,19 +596,20 @@ impl Inkling2VisionTower {
                 dst_patch_off += n_img_patches;
             }
         }
-        let d_m1 = sess.alloc_buffer(total_merged * (self.proj_in.out_features as usize) * 2)?;
+        let d_m1 = sess.alloc_buffer(total_merged * (self.proj_in.out_features() as usize) * 2)?;
         self.proj_in.forward(
             sess,
             DevicePtr::from_buf(&d_patches_out),
             DeviceMutPtr::from_buf(&d_m1),
             total_merged as i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         ops_vision::gelu_fp16(
             DevicePtr::from_buf(&d_m1),
             DeviceMutPtr::from_buf(&d_m1),
-            (total_merged * (self.proj_in.out_features as usize)) as i64,
+            (total_merged * (self.proj_in.out_features() as usize)) as i64,
             stream,
         )?;
         let d_out = sess.alloc_buffer(total_merged * self.text_hidden_size * 2)?;
@@ -607,6 +619,7 @@ impl Inkling2VisionTower {
             DeviceMutPtr::from_buf(&d_out),
             total_merged as i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         // Synchronize before dropping local scratch DeviceBuffers back to the VRAM pool.
@@ -674,12 +687,12 @@ fn bind_lin(arena: &WeightArena, prefix: &str, out_f: usize, in_f: usize) -> Res
     let bias = arena
         .get_opt(&format!("{prefix}.bias"))
         .map(|(_, p)| DevicePtr::from_raw(p));
-    Ok(VisionLinear {
-        weight: DevicePtr::from_raw(ptr),
+    Ok(VisionLinear::fp16(
+        DevicePtr::from_raw(ptr),
         bias,
-        out_features: out_f as i32,
-        in_features: in_f as i32,
-    })
+        out_f as i32,
+        in_f as i32,
+    ))
 }
 
 #[cfg(test)]

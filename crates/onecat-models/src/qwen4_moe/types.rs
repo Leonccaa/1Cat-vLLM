@@ -13,9 +13,9 @@ use onecat_ops::{
     OnecatStream, PinnedBuf, PinnedRing, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::{DFlash2Rope, StepRope};
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
+use onecat_weights::LinearWeight;
 
 use super::ple_batch::AheadRows;
 

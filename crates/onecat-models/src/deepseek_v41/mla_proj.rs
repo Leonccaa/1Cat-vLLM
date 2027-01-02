@@ -12,8 +12,7 @@ use onecat_ops::{
     OnecatQuantLayout, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
-use crate::linear_weight::fp8_scale_offset;
+use onecat_weights::{LinearWeight, fp8_scale_offset};
 
 use super::DeepseekV41Rank;
 use super::types::{

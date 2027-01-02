@@ -12,11 +12,11 @@ use onecat_plan::{KvCodecKind, ModelConfig};
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::DFlash2Rope;
 use crate::blocks::{
     BucketedGraphRunner, DEFAULT_SELECTOR_TOP_K, GraphBucketPolicy, SpecCandidateSelector,
 };
+use onecat_weights::LinearWeight;
 
 use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{DFlash2LayerWeights, DFlash2State, Qwen4DFlash2Shared};

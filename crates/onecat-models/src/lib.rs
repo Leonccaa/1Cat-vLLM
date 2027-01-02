@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Model abstractions, LinearWeight dispatch, and ModelRunner trait.
+// 1Cat-vLLM 2.0.0 — Model abstractions and ModelRunner trait.
 
 pub mod blocks;
 pub mod deepseek_v41;
@@ -8,7 +8,8 @@ mod draft_trees;
 pub mod gemma4;
 pub mod glm_loop;
 pub mod inkling2;
-mod linear_weight;
+#[cfg(test)]
+mod linear_weight_tests;
 pub mod llama_qwen;
 pub mod looped_pp;
 pub mod mistral5;
@@ -44,7 +45,6 @@ pub use draft_trees::DraftTrees;
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
-pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use looped_pp::{
     LOOPED_PP_PASS_B_GRAPH_BIT, LoopedAltIoShape, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,

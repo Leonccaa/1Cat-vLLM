@@ -29,7 +29,6 @@ use onecat_weights::{
 use serde_json::Value;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, DFlash2Rope,
     SharedDFlash2Engine, detect_dflash2_meta, spec_batch_cap,
@@ -40,6 +39,7 @@ use crate::blocks::{
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
+use onecat_weights::LinearWeight;
 
 use self::layers::forward_backbone;
 use self::two_part::StagedParts;

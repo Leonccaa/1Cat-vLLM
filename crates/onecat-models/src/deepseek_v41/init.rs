@@ -16,7 +16,8 @@ use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
 };
-use crate::{LinearWeight, PP_RING_SLOTS, PipelineStageConfig, handover_ring_slot_bytes};
+use crate::{PP_RING_SLOTS, PipelineStageConfig, handover_ring_slot_bytes};
+use onecat_weights::LinearWeight;
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{

@@ -8,9 +8,9 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{DenseMlpWeights, HybridGdnPool, KvLayerStorage, PagedKvArena, VisionBridge};
+use onecat_weights::LinearWeight;
 
 pub(super) enum GdnQkvzProj {
     Fused(LinearWeight),

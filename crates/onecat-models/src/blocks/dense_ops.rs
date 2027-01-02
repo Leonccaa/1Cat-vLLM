@@ -15,7 +15,7 @@ use onecat_ops::{
     OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::kv_arena::PagedKvArena;
 use super::step_io::StepDeviceStaging;

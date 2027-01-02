@@ -11,8 +11,8 @@ use onecat_ops::{
     OnecatHcPeerUpMixDesc, OnecatRmsNormDesc, OnecatStream, P2pLlHandle, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;

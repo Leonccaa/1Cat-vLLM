@@ -18,10 +18,10 @@ use onecat_ops::{
     Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::forward as shared;
 use crate::blocks::dflash2::forward::spec_paged_gqa_takes;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};

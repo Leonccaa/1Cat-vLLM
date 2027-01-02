@@ -11,9 +11,8 @@ use onecat_ops::{
     OnecatMoeMxfp4QpnGuRepackDesc, OnecatQuantLayout, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 use onecat_plan::{GlmLoopConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::WeightArena;
+use onecat_weights::{LinearWeight, WeightArena};
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::prepack_fp8_qpn8_in_place;
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, UnifiedLmHead, VocabParallelEmbed, is_unsupported,

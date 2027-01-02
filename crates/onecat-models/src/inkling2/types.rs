@@ -10,8 +10,8 @@ use onecat_ops::{
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::{DenseMlpWeights, DenseQkvProj};
+use onecat_weights::LinearWeight;
 
 /// Packed `inkling2.config_meta` FP32 header version & slot counts.
 pub const INKLING2_META_MAGIC: f32 = 202602.0;

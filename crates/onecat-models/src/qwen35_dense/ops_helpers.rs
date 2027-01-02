@@ -15,7 +15,8 @@ use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{
     PoolingStrategy, build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32, require_comm,
 };
-use crate::{LinearWeight, ModelRunner, StepInput};
+use crate::{ModelRunner, StepInput};
+use onecat_weights::LinearWeight;
 
 use super::Qwen35DenseRank;
 use super::types::{FullAttnQkvProj, KvProj, Qwen35ExecView};

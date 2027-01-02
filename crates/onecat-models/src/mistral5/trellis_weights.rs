@@ -12,7 +12,7 @@ use super::weights::{
     PrepackScratch, opt_fp32_ptr, prepack_mxfp4_in_place, prepack_nvfp4_in_place, req_first_ptr,
     req_ptr,
 };
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 use onecat_weights::WeightArena;
 
 pub(super) fn load_latent_moe_weights(

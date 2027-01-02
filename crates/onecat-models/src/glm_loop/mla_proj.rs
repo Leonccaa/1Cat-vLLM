@@ -18,8 +18,8 @@ use onecat_ops::{
     OnecatSliceCopyDesc, OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::GlmLoopRank;
 use super::types::{

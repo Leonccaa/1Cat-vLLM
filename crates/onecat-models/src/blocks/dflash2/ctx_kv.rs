@@ -12,8 +12,8 @@ use onecat_ops::{
     OnecatQkNormRopeKvDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
+use onecat_weights::LinearWeight;
 
 use super::weights::linear_forward_fast;
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};

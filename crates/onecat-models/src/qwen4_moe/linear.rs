@@ -11,7 +11,7 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::types::PackedM8Weight;
 

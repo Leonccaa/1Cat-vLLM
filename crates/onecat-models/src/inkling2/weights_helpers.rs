@@ -9,7 +9,6 @@ use onecat_plan::{Inkling2CacheLayout, LayerKind, ModelConfig, SM70ExecutionPlan
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::kv_budget::{
     DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
     query_live_kv_budget,
@@ -18,6 +17,7 @@ use crate::blocks::{
     VisionBridge, f16_to_f32, get_tensor_any, get_tensor_opt_any, resolve_linear,
     resolve_linear_opt,
 };
+use onecat_weights::LinearWeight;
 
 use super::types::{
     AttnResBlend, AttnResStackWeights, Inkling2Meta, LoopConfig, LoopControllerWeights,

@@ -16,8 +16,8 @@ use tracing::info;
 use crate::arch::VisionArch;
 use crate::pil_resample::fill_rows;
 use crate::tower::{
-    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
-    VisionTowerConfig, VisionTowerWeights,
+    VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionLayerNormWeights, VisionLinear,
+    VisionMlpWeights, VisionProjector, VisionTower, VisionTowerConfig, VisionTowerWeights,
 };
 use crate::tower_fetch::BlockFetch;
 
@@ -293,6 +293,7 @@ impl VisionTower {
             let bp = format!("{prefix}.blocks.{i}");
             let mlp = if is_swiglu {
                 VisionMlpWeights::SwiGlu {
+                    limit: 0.0,
                     gate_proj: bind_linear(
                         arena,
                         &format!("{bp}.mlp.gate_proj"),
@@ -338,6 +339,7 @@ impl VisionTower {
                 )?,
                 out_proj: bind_linear(arena, &format!("{bp}.attn.proj"), hidden_size, hidden_size)?,
                 norm2: bind_ln(arena, &format!("{bp}.norm2"))?,
+                qk_norm: None,
                 mlp,
             });
         }
@@ -393,33 +395,36 @@ impl VisionTower {
             image_std,
             min_pixels: 64 * factor * factor,
             max_pixels: crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * factor * factor,
+            rows_per_chunk: VISION_ROWS_UNCHUNKED,
         };
 
         let weights = VisionTowerWeights {
-            patch_embed: VisionLinear {
-                weight: DevicePtr::from_raw(pe_ptr),
-                bias: pe_bias,
-                out_features: hidden_size as i32,
-                in_features: patch_dim as i32,
-            },
+            patch_embed: VisionLinear::fp16(
+                DevicePtr::from_raw(pe_ptr),
+                pe_bias,
+                hidden_size as i32,
+                patch_dim as i32,
+            ),
             pos_embed,
             blocks,
             post_norm,
-            projector_fc1: VisionLinear {
-                weight: DevicePtr::from_raw(proj1_ptr),
-                bias: arena
-                    .get_opt(&format!("{proj1_prefix}.bias"))
-                    .map(|(_, p)| DevicePtr::from_raw(p)),
-                out_features: projector_hidden_size as i32,
-                in_features: merged_dim as i32,
-            },
-            projector_fc2: VisionLinear {
-                weight: DevicePtr::from_raw(proj2_ptr),
-                bias: arena
-                    .get_opt(&format!("{proj2_prefix}.bias"))
-                    .map(|(_, p)| DevicePtr::from_raw(p)),
-                out_features: text_hidden_size as i32,
-                in_features: projector_hidden_size as i32,
+            projector: VisionProjector::GeluMlp {
+                fc1: VisionLinear::fp16(
+                    DevicePtr::from_raw(proj1_ptr),
+                    arena
+                        .get_opt(&format!("{proj1_prefix}.bias"))
+                        .map(|(_, p)| DevicePtr::from_raw(p)),
+                    projector_hidden_size as i32,
+                    merged_dim as i32,
+                ),
+                fc2: VisionLinear::fp16(
+                    DevicePtr::from_raw(proj2_ptr),
+                    arena
+                        .get_opt(&format!("{proj2_prefix}.bias"))
+                        .map(|(_, p)| DevicePtr::from_raw(p)),
+                    text_hidden_size as i32,
+                    projector_hidden_size as i32,
+                ),
             },
         };
 
@@ -711,12 +716,12 @@ fn bind_linear(
     let bias = arena
         .get_opt(&format!("{prefix}.bias"))
         .map(|(_, p)| DevicePtr::from_raw(p));
-    Ok(VisionLinear {
-        weight: DevicePtr::from_raw(ptr),
+    Ok(VisionLinear::fp16(
+        DevicePtr::from_raw(ptr),
         bias,
-        out_features: expected_out as i32,
-        in_features: expected_in as i32,
-    })
+        expected_out as i32,
+        expected_in as i32,
+    ))
 }
 
 fn infer_patch_embed_dims(shape: &[i64]) -> Result<(usize, usize, usize, usize)> {

@@ -24,15 +24,14 @@ use onecat_ops::{
     OnecatDtype, OnecatRmsNormDesc, OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
-use onecat_weights::lora::PeftLoraTarget as Target;
-
 use crate::blocks::dense_ops::{
     DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
 };
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::lora::{LayerLora, LoraPool};
 use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
+use onecat_weights::LinearWeight;
+use onecat_weights::lora::PeftLoraTarget as Target;
 
 use super::attention::{StepShape, write_kv_and_attend};
 use super::two_part::{StagedParts, run_layers_in_two_parts};

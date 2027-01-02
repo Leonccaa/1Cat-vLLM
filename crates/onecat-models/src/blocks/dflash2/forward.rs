@@ -24,9 +24,9 @@ use onecat_ops::{
     OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed, require_comm};
+use onecat_weights::LinearWeight;
 
 use super::SharedDFlash2Engine;
 use super::sharded::embed_and_norm_draft_tokens;

@@ -30,7 +30,7 @@ use onecat_ops::{
 use onecat_plan::KvCodecKind;
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
 /// Legacy 20-element packs are transparently accepted (`is_causal = true`, `rope_theta = None`).

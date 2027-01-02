@@ -12,11 +12,11 @@ use onecat_plan::{GEMMA4_EXPERT_SCALES, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use onecat_weights::nvfp4_layout::require_expert_scales;
 
-use crate::LinearWeight;
 use crate::blocks::{
     get_tensor_any, get_tensor_opt_any, resolve_dense_mlp, resolve_linear, resolve_linear_lm_head,
     resolve_linear_opt,
 };
+use onecat_weights::LinearWeight;
 
 use super::types::{
     Gemma4AttnKind, Gemma4AttnProj, Gemma4LayerWeights, Gemma4Meta, Gemma4MoeExperts,

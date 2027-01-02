@@ -298,7 +298,7 @@ impl DeepseekV41Rank {
             && num_tokens <= max_fused_m
             && sh_inter == self.moe_inter_local
             && let (
-                crate::LinearWeight::Fp8 {
+                onecat_weights::LinearWeight::Fp8 {
                     codes: gu_c,
                     scales: gu_s,
                     layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
@@ -307,7 +307,7 @@ impl DeepseekV41Rank {
                     n: gu_n,
                     k: 5120,
                 },
-                crate::LinearWeight::Fp8 {
+                onecat_weights::LinearWeight::Fp8 {
                     codes: dn_c,
                     scales: dn_s,
                     layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
@@ -454,8 +454,8 @@ impl DeepseekV41Rank {
             && sh_ws_aligned
             && is_qpn8_prefill(&moe.shared_gate_up, sh_ws_len)
             && is_qpn8_prefill(&moe.shared_down, sh_ws_len);
-        let sh_no_splitk = |w: &crate::LinearWeight| {
-            let crate::LinearWeight::Fp8 { n, k, .. } = *w else {
+        let sh_no_splitk = |w: &onecat_weights::LinearWeight| {
+            let onecat_weights::LinearWeight::Fp8 { n, k, .. } = *w else {
                 return false;
             };
             n > 0

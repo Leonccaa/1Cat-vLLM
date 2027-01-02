@@ -12,11 +12,11 @@ use onecat_ops::{
     OnecatMoeSkinnyPrefillDesc, OnecatQuantLayout, OnecatStream, P2pLlHandle, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::moe_dispatch::{
     SkinnyMoeCommonArgs, SkinnyMoeFp8Weights, SkinnyMoeNvfp4Weights, run_skinny_fp8_single_pass,
     run_skinny_nvfp4_single_pass,
 };
+use onecat_weights::LinearWeight;
 
 use super::shared::{Qwen4ExecView, qwen4_allow_skinny_single_pass_moe};
 use super::types::{HcWeights, MoeExpertsWeights};

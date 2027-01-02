@@ -11,6 +11,8 @@
 //   - vision_language_adapter: w_in [3072, 2048] -> exact tanh-approx GELU -> w_out [3072, 3072]
 // Strictly zero `unsafe`, zero `.unwrap()/.expect()`.
 
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_norm;
@@ -18,7 +20,7 @@ use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatRmsNormDesc,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatRmsNormDesc,
     OnecatSpecRmsNormResDesc, OnecatSplit4WayDesc, OnecatStream, OnecatVisionPatchifyDesc,
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, Session,
 };
@@ -186,12 +188,12 @@ fn require_linear(arena: &WeightArena, name: &str) -> Result<VisionLinear> {
             meta.shape
         );
     }
-    Ok(VisionLinear {
-        weight: DevicePtr::from_raw(ptr),
-        bias: None,
-        out_features: meta.shape[0] as i32,
-        in_features: meta.shape[1] as i32,
-    })
+    Ok(VisionLinear::fp16(
+        DevicePtr::from_raw(ptr),
+        None,
+        meta.shape[0] as i32,
+        meta.shape[1] as i32,
+    ))
 }
 
 fn require_norm_ptr(arena: &WeightArena, name: &str) -> Result<DevicePtr> {
@@ -217,12 +219,12 @@ impl PixtralVisionTower {
         }
         let tp = tp_size.max(1);
         let patch_conv = require_linear(arena, "vision_encoder.patch_conv.weight")?;
-        let hidden_size = patch_conv.out_features as usize;
+        let hidden_size = patch_conv.out_features() as usize;
         let expected_patch_in = 3 * cfg.patch_size * cfg.patch_size;
-        if patch_conv.in_features as usize != expected_patch_in {
+        if patch_conv.in_features() as usize != expected_patch_in {
             bail!(
                 "Pixtral patch_conv in_features={} != expected {expected_patch_in}",
-                patch_conv.in_features
+                patch_conv.in_features()
             );
         }
         let ln_pre = require_norm_ptr(arena, "vision_encoder.ln_pre.weight")?;
@@ -230,7 +232,7 @@ impl PixtralVisionTower {
         let patch_merger = require_linear(arena, "patch_merger.merging_layer.weight")?;
         let adapter_w_in = require_linear(arena, "vision_language_adapter.w_in.weight")?;
         let adapter_w_out = require_linear(arena, "vision_language_adapter.w_out.weight")?;
-        let text_hidden_size = adapter_w_out.out_features as usize;
+        let text_hidden_size = adapter_w_out.out_features() as usize;
 
         let num_layers = (0usize..)
             .take_while(|l| {
@@ -255,8 +257,8 @@ impl PixtralVisionTower {
             let w13 = require_linear(arena, &format!("{base}.feed_forward.w13.weight"))?;
             let w2 = require_linear(arena, &format!("{base}.feed_forward.w2.weight"))?;
             if l == 0 {
-                local_hidden_size = wo.in_features as usize;
-                local_intermediate_size = w2.in_features as usize;
+                local_hidden_size = wo.in_features() as usize;
+                local_intermediate_size = w2.in_features() as usize;
             }
             blocks.push(PixtralBlockWeights {
                 attention_norm,
@@ -391,6 +393,8 @@ impl PixtralVisionTower {
         let d_ffn_gu = req_buf(&ws.d_ffn_gate_up, "d_ffn_gate_up")?;
         let d_ffn_act = req_buf(&ws.d_ffn_act, "d_ffn_act")?;
         let d_silu_scratch = req_buf(&ws.d_silu_scratch, "d_silu_scratch")?;
+        // The tower's layers are FP16 (`require_linear`), which need no dequantization workspace.
+        let no_workspace = DeviceView::of(Arc::new(sess.alloc_buffer(0)?));
         let d_rcos = req_buf(&ws.d_rope_cos, "d_rope_cos")?;
         let d_rsin = req_buf(&ws.d_rope_sin, "d_rope_sin")?;
         let d_cu = req_buf(&ws.d_cu_seqlens, "d_cu_seqlens")?;
@@ -438,6 +442,7 @@ impl PixtralVisionTower {
             DeviceMutPtr::from_buf(d_normed),
             n_i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         ops_norm::rms_norm_fp16(
@@ -478,6 +483,7 @@ impl PixtralVisionTower {
                 DeviceMutPtr::from_buf(d_qkv),
                 n_i32,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_tensor::split_4way_fp16(
@@ -530,6 +536,7 @@ impl PixtralVisionTower {
                 n_i32,
                 1.0 / PIXTRAL_WO_RES_SCALE,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             if let Some(c) = tp_comm {
@@ -564,6 +571,7 @@ impl PixtralVisionTower {
                 n_i32,
                 1.0 / PIXTRAL_GATE_UP_SCALE,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_spec::spec_silu_mul_sm70(
@@ -586,6 +594,7 @@ impl PixtralVisionTower {
                 n_i32,
                 1.0 / PIXTRAL_W2_GEMM_SCALE,
                 0.0,
+                &no_workspace,
                 stream,
             )?;
             ops_spec::spec_scale_rows_fp16(
@@ -649,6 +658,7 @@ impl PixtralVisionTower {
             DeviceMutPtr::from_buf(d_pm),
             m_i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         self.adapter_w_in.forward(
@@ -657,6 +667,7 @@ impl PixtralVisionTower {
             DeviceMutPtr::from_buf(d_pmid),
             m_i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         ops_vision::gelu_fp16(
@@ -671,6 +682,7 @@ impl PixtralVisionTower {
             DeviceMutPtr::from_buf(d_pout),
             m_i32,
             0.0,
+            &no_workspace,
             stream,
         )?;
         Ok((DevicePtr::from_buf(d_pout), total_merged))

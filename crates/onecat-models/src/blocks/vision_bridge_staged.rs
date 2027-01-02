@@ -75,10 +75,13 @@ impl VisionBridge {
         }
         let mut new = StagedSize::default();
         let mut tokens = 0usize;
+        // The rows the step scatters: those of its pictures that lie inside it.
+        let mut step_rows = 0usize;
         let hidden = self.expected_text_hidden as usize;
         for vi in vision_inputs {
             let n = vi.step_token_positions.len();
             tokens += n;
+            step_rows += vi.step_token_positions.iter().filter(|&&p| p >= 0).count();
             // As `prepare_prefill_with_cache` decides it: embeddings of another length are no hit.
             let cached = self.embed_cache.peek(resolve_cache_key(vi, vt.config()));
             if vi.precomputed_embeds_fp16.is_none() && cached.is_none_or(|c| c.len() != n * hidden)
@@ -86,17 +89,14 @@ impl VisionBridge {
                 new.add(n, vi.video_frames.len());
             }
         }
+        // The step's rows first: growing them gives the encoder's buffers back.
+        ws.ensure_step_rows(sess, step_rows, hidden, stream)?;
         let m2 = vt.config().merge_size * vt.config().merge_size;
         if new.images > 0 {
             vt.ensure_batch_capacity(sess, ws, new.batch_tokens() * m2, new.images, stream)?;
         }
-        ws.ensure_vision_embeds_capacity_on_stream(
-            sess,
-            tokens,
-            self.expected_text_hidden as usize,
-            stream,
-        )?;
-        ws.ensure_vision_positions_capacity(sess, tokens)?;
+        // Positions for every token: rows the encode writes in place keep them all.
+        ws.ensure_vision_positions_capacity(sess, tokens, stream)?;
         self.staged = vision_inputs.to_vec();
         Ok(())
     }

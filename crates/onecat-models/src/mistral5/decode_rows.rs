@@ -6,8 +6,7 @@
 use anyhow::{Result, ensure};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16RowsDesc, OnecatStream};
-
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// Most tokens of any pass whose FP16 products take the row kernel. A longer prompt chunk takes the
 /// library's GEMM, whose bits do not depend on where the prompt was cut.

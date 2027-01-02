@@ -4,16 +4,20 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
-use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatStream, Session,
-};
-use onecat_plan::{ModelConfig, ModelFamily};
+use onecat_ops::norm_hc as ops_norm;
+use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatStream, Session};
+use onecat_plan::{ModelConfig, ModelFamily, VisionDequantBytes};
+use onecat_weights::LinearWeight;
 
 use crate::load::VisionPosEmbed;
 use crate::preprocess::PreprocessConfig;
 
-use crate::tower_split::SPLIT_SLACK_ROWS;
+pub use onecat_plan::VISION_ROWS_PER_CHUNK;
+
+/// `rows_per_chunk` of a tower whose encode batch is capped (`MAX_VIT_SUBBATCH_MERGED_TOKENS`): one
+/// chunk however many rows there are, so the QKV projection, the MLP and the projector stay one
+/// launch each and the activation buffers are bounded by the cap.
+pub const VISION_ROWS_UNCHUNKED: usize = usize::MAX;
 
 /// Configuration for a pure-SM70 Vision Transformer + spatial merger + MLP projector.
 #[derive(Debug, Clone)]
@@ -37,6 +41,9 @@ pub struct VisionTowerConfig {
     pub image_std: [f32; 3],
     pub min_pixels: usize,
     pub max_pixels: usize,
+    /// Patch rows per chunk of the norms, the QKV projection and the MLP of a block; the gated
+    /// merger takes `VisionWorkspaceDims::merger_rows_per_chunk` merge groups.
+    pub rows_per_chunk: usize,
 }
 
 impl VisionTowerConfig {
@@ -63,6 +70,7 @@ impl VisionTowerConfig {
                 image_std: [0.5, 0.5, 0.5],
                 min_pixels: 256 * 32 * 32,
                 max_pixels: 1280 * 32 * 32,
+                rows_per_chunk: VISION_ROWS_UNCHUNKED,
             },
             ModelFamily::DeepseekV41 => Self {
                 hidden_size: 1152,
@@ -84,6 +92,7 @@ impl VisionTowerConfig {
                 image_std: [0.5, 0.5, 0.5],
                 min_pixels: 256 * 28 * 28,
                 max_pixels: 1280 * 28 * 28,
+                rows_per_chunk: VISION_ROWS_UNCHUNKED,
             },
             _ => Self {
                 hidden_size: 1024,
@@ -105,6 +114,7 @@ impl VisionTowerConfig {
                 image_std: [0.26862954, 0.261_302_6, 0.275_777_1],
                 min_pixels: 256 * 28 * 28,
                 max_pixels: 1024 * 28 * 28,
+                rows_per_chunk: VISION_ROWS_UNCHUNKED,
             },
         }
     }
@@ -134,6 +144,9 @@ impl VisionTowerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.rows_per_chunk == 0 {
+            bail!("VisionTowerConfig rows_per_chunk must be > 0");
+        }
         if self.hidden_size == 0
             || self.intermediate_size == 0
             || self.text_hidden_size == 0
@@ -171,16 +184,57 @@ impl VisionTowerConfig {
     }
 }
 
-/// FP16 linear layer weight (`[out_features, in_features]`) with optional bias (`[out_features]`).
+/// Linear layer of a vision tower: a weight in any format `LinearWeight` knows (FP16, NVFP4, MXFP8,
+/// block FP8, ...) with an optional FP16 bias (`[out_features]`).
 #[derive(Debug, Clone, Copy)]
 pub struct VisionLinear {
-    pub weight: DevicePtr,
+    pub weight: LinearWeight,
     pub bias: Option<DevicePtr>,
-    pub out_features: i32,
-    pub in_features: i32,
 }
 
 impl VisionLinear {
+    /// An FP16 weight `[out_features, in_features]`.
+    pub fn fp16(
+        weight: DevicePtr,
+        bias: Option<DevicePtr>,
+        out_features: i32,
+        in_features: i32,
+    ) -> Self {
+        Self {
+            weight: LinearWeight::Fp16 {
+                weight,
+                n: out_features,
+                k: in_features,
+            },
+            bias,
+        }
+    }
+
+    pub fn out_features(&self) -> i32 {
+        self.weight.out_features()
+    }
+
+    pub fn in_features(&self) -> i32 {
+        self.weight.in_features()
+    }
+
+    /// Bytes of the GEMM workspace this layer needs at a large row count: a quantized weight is
+    /// dequantized to FP16 first (`onecat_plan::dequant_workspace_bytes`), an FP16 weight
+    /// needs none.
+    pub fn gemm_workspace_bytes(&self) -> usize {
+        match self.weight {
+            LinearWeight::Fp16 { .. } => 0,
+            _ => onecat_plan::dequant_workspace_bytes(
+                self.out_features() as usize,
+                self.in_features() as usize,
+            ),
+        }
+    }
+
+    /// `output = input * weight^T + bias` (`beta` 0), or `output += ...` (`beta` 1, FP16 weights only:
+    /// the quantized GEMMs have no accumulate form, so a quantized layer is refused with `beta` != 0).
+    /// `workspace` is the dequantization workspace (see [`Self::gemm_workspace_bytes`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         sess: &Session,
@@ -188,11 +242,13 @@ impl VisionLinear {
         output: DeviceMutPtr,
         m: i32,
         beta: f32,
+        workspace: &DeviceView,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_alpha(sess, input, output, m, 1.0, beta, stream)
+        self.forward_alpha(sess, input, output, m, 1.0, beta, workspace, stream)
     }
 
+    /// [`Self::forward`] with the product scaled by `alpha` (FP16 weights only, like `beta` != 0).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_alpha(
         &self,
@@ -202,23 +258,46 @@ impl VisionLinear {
         m: i32,
         alpha: f32,
         beta: f32,
+        workspace: &DeviceView,
         stream: OnecatStream,
     ) -> Result<()> {
-        let desc = OnecatGemmFp16Desc {
-            a: input.as_ptr(),
-            b: self.weight.as_ptr(),
-            bias: DevicePtr::from_opt(self.bias).as_ptr(),
-            c: output.as_mut_ptr(),
-            m,
-            n: self.out_features,
-            k: self.in_features,
-            alpha,
-            beta,
-            out_fp32: false,
-            accumulate_fp32: true,
-            row_invariant: false,
-        };
-        ops_linear::gemm_fp16(sess, &desc, stream)
+        match self.weight {
+            LinearWeight::Fp16 { weight, n, k } => {
+                let desc = OnecatGemmFp16Desc {
+                    a: input.as_ptr(),
+                    b: weight.as_ptr(),
+                    bias: DevicePtr::from_opt(self.bias).as_ptr(),
+                    c: output.as_mut_ptr(),
+                    m,
+                    n,
+                    k,
+                    alpha,
+                    beta,
+                    out_fp32: false,
+                    accumulate_fp32: true,
+                    row_invariant: false,
+                };
+                ops_linear::gemm_fp16(sess, &desc, stream)
+            }
+            _ => {
+                if alpha != 1.0 || beta != 0.0 {
+                    bail!(
+                        "a quantized VisionLinear computes input * weight^T + bias only \
+                         (alpha {alpha}, beta {beta})"
+                    );
+                }
+                self.weight.forward_bias(
+                    sess,
+                    input.as_ptr(),
+                    DevicePtr::from_opt(self.bias).as_ptr(),
+                    output.as_mut_ptr(),
+                    m,
+                    workspace.as_mut_ptr(),
+                    workspace.len(),
+                    stream,
+                )
+            }
+        }
     }
 
     pub(crate) fn check_dims(
@@ -227,17 +306,49 @@ impl VisionLinear {
         expected_out: usize,
         expected_in: usize,
     ) -> Result<()> {
-        if self.weight.is_null() {
+        if let LinearWeight::Fp16 { weight, .. } = self.weight
+            && weight.is_null()
+        {
             bail!("VisionLinear '{name}' has null weight pointer");
         }
-        if self.out_features as usize != expected_out || self.in_features as usize != expected_in {
+        if self.out_features() as usize != expected_out
+            || self.in_features() as usize != expected_in
+        {
             bail!(
                 "VisionLinear '{name}' [{}x{}] != expected [{expected_out}x{expected_in}]",
-                self.out_features,
-                self.in_features
+                self.out_features(),
+                self.in_features()
             );
         }
         Ok(())
+    }
+}
+
+impl VisionLinear {
+    /// `accum += input * W^T (+ bias)` for `m` rows. An FP16 layer accumulates in the GEMM; a
+    /// quantized layer cannot, so it writes `scratch` and adds it to `accum`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_accumulate(
+        &self,
+        sess: &Session,
+        input: DevicePtr,
+        accum: DeviceMutPtr,
+        scratch: DeviceMutPtr,
+        m: i32,
+        workspace: &DeviceView,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if matches!(self.weight, LinearWeight::Fp16 { .. }) {
+            return self.forward(sess, input, accum, m, 1.0, workspace, stream);
+        }
+        self.forward(sess, input, scratch, m, 0.0, workspace, stream)?;
+        ops_norm::add_fp16(
+            accum.as_const(),
+            scratch.as_const(),
+            accum,
+            i64::from(m) * i64::from(self.out_features()),
+            stream,
+        )
     }
 }
 
@@ -259,7 +370,19 @@ pub enum VisionMlpWeights {
         gate_proj: VisionLinear,
         up_proj: VisionLinear,
         down_proj: VisionLinear,
+        /// Clamp of the gate (upper) and the up projection (both sides); `0.0` = no clamp.
+        limit: f32,
     },
+}
+
+/// RMSNorm weights of the query and the key, applied per head before the rotary embedding.
+#[derive(Debug, Clone, Copy)]
+pub struct VisionQkNormWeights {
+    /// `[head_dim]` FP16 gamma of the query norm.
+    pub q: DevicePtr,
+    /// `[head_dim]` FP16 gamma of the key norm.
+    pub k: DevicePtr,
+    pub eps: f32,
 }
 
 /// Weights for one Vision Transformer encoder block.
@@ -267,506 +390,104 @@ pub enum VisionMlpWeights {
 pub struct VisionBlockWeights {
     pub norm1: VisionLayerNormWeights,
     pub qkv: VisionLinear,
+    pub qk_norm: Option<VisionQkNormWeights>,
     pub out_proj: VisionLinear,
     pub norm2: VisionLayerNormWeights,
     pub mlp: VisionMlpWeights,
 }
 
-/// Full weight set for a Vision Transformer tower + 2-layer GELU projector.
+/// Merger of the GLM tower: a downsample GEMM over each merge group, a projection, LayerNorm,
+/// exact GELU, then a clamped SwiGLU MLP.
+#[derive(Debug, Clone, Copy)]
+pub struct VisionGatedMerger {
+    /// `[text_hidden, merged_dim]`, `merged_dim = hidden * merge * merge`.
+    pub downsample: VisionLinear,
+    /// `[text_hidden, text_hidden]`.
+    pub proj: VisionLinear,
+    /// LayerNorm over `text_hidden`; `beta` is required.
+    pub norm: VisionLayerNormWeights,
+    pub norm_eps: f32,
+    /// `[projector_hidden, text_hidden]`.
+    pub gate_proj: VisionLinear,
+    pub up_proj: VisionLinear,
+    /// `[text_hidden, projector_hidden]`.
+    pub down_proj: VisionLinear,
+    /// See `VisionMlpWeights::SwiGlu::limit`.
+    pub limit: f32,
+}
+
+/// The tower's output stage after the spatial merge.
+#[derive(Debug, Clone)]
+pub enum VisionProjector {
+    /// `fc1 -> tanh GELU -> fc2`.
+    GeluMlp {
+        fc1: VisionLinear,
+        fc2: VisionLinear,
+    },
+    GatedMerger(Box<VisionGatedMerger>),
+}
+
+impl VisionProjector {
+    fn linears(&self) -> Vec<&VisionLinear> {
+        match self {
+            Self::GeluMlp { fc1, fc2 } => vec![fc1, fc2],
+            Self::GatedMerger(m) => vec![
+                &m.downsample,
+                &m.proj,
+                &m.gate_proj,
+                &m.up_proj,
+                &m.down_proj,
+            ],
+        }
+    }
+
+    fn is_gated(&self) -> bool {
+        matches!(self, Self::GatedMerger(_))
+    }
+}
+
+/// Full weight set for a Vision Transformer tower and its projector.
 #[derive(Debug, Clone)]
 pub struct VisionTowerWeights {
     pub patch_embed: VisionLinear,
     pub pos_embed: Option<VisionPosEmbed>,
     pub blocks: Vec<VisionBlockWeights>,
     pub post_norm: Option<VisionLayerNormWeights>,
-    pub projector_fc1: VisionLinear,
-    pub projector_fc2: VisionLinear,
+    pub projector: VisionProjector,
 }
 
-/// Reusable GPU scratch workspace for `VisionTower` execution.
-pub struct VisionWorkspace {
-    pub(crate) d_rgb_u8: DeviceBuffer,
-    pub(crate) d_cu_seqlens: DeviceBuffer,
-    pub(crate) d_grid_hw: DeviceBuffer,
-    pub(crate) d_rope_cos: DeviceBuffer,
-    pub(crate) d_rope_sin: DeviceBuffer,
-    pub(crate) d_patches_fp16: DeviceBuffer,
-    pub(crate) d_pos_embed: DeviceBuffer,
-    pub(crate) d_hidden: DeviceBuffer,
-    pub(crate) d_normed: DeviceBuffer,
-    pub(crate) d_qkv: DeviceBuffer,
-    pub(crate) d_q: DeviceBuffer,
-    pub(crate) d_k: DeviceBuffer,
-    pub(crate) d_v: DeviceBuffer,
-    pub(crate) d_attn_out: DeviceBuffer,
-    pub(crate) d_mlp_mid: DeviceBuffer,
-    pub(crate) d_mlp_aux: DeviceBuffer,
-    pub(crate) d_mlp_gate_up: DeviceBuffer,
-    pub(crate) d_merged: DeviceBuffer,
-    pub(crate) d_proj_mid: DeviceBuffer,
-    pub(crate) d_vision_embeds: DeviceBuffer,
-    pub(crate) d_vision_positions: DeviceBuffer,
-    /// The block that runs, when the ranks share the weights (`tower_fetch`).
-    pub(crate) d_block: DeviceBuffer,
-}
-
-impl VisionWorkspace {
-    pub fn empty(sess: &Session) -> Result<Self> {
-        Ok(Self {
-            d_rgb_u8: sess.alloc_buffer(0)?,
-            d_cu_seqlens: sess.alloc_buffer(0)?,
-            d_grid_hw: sess.alloc_buffer(0)?,
-            d_rope_cos: sess.alloc_buffer(0)?,
-            d_rope_sin: sess.alloc_buffer(0)?,
-            d_patches_fp16: sess.alloc_buffer(0)?,
-            d_pos_embed: sess.alloc_buffer(0)?,
-            d_hidden: sess.alloc_buffer(0)?,
-            d_normed: sess.alloc_buffer(0)?,
-            d_qkv: sess.alloc_buffer(0)?,
-            d_q: sess.alloc_buffer(0)?,
-            d_k: sess.alloc_buffer(0)?,
-            d_v: sess.alloc_buffer(0)?,
-            d_attn_out: sess.alloc_buffer(0)?,
-            d_mlp_mid: sess.alloc_buffer(0)?,
-            d_mlp_aux: sess.alloc_buffer(0)?,
-            d_mlp_gate_up: sess.alloc_buffer(0)?,
-            d_merged: sess.alloc_buffer(0)?,
-            d_proj_mid: sess.alloc_buffer(0)?,
-            d_vision_embeds: sess.alloc_buffer(0)?,
-            d_vision_positions: sess.alloc_buffer(0)?,
-            d_block: sess.alloc_buffer(0)?,
-        })
-    }
-
-    pub fn new(
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        max_patches: usize,
-        max_images: usize,
-    ) -> Result<Self> {
-        let mut ws = Self::empty(sess)?;
-        ws.ensure_capacity(sess, cfg, max_patches, max_images)?;
-        Ok(ws)
-    }
-
-    /// Bytes currently retained in intermediate ViT encode scratch buffers (excluding
-    /// `d_vision_embeds` and `d_vision_positions`).
-    pub fn encode_scratch_bytes(&self) -> usize {
-        [
-            &self.d_rgb_u8,
-            &self.d_cu_seqlens,
-            &self.d_grid_hw,
-            &self.d_rope_cos,
-            &self.d_rope_sin,
-            &self.d_patches_fp16,
-            &self.d_pos_embed,
-            &self.d_hidden,
-            &self.d_normed,
-            &self.d_qkv,
-            &self.d_q,
-            &self.d_k,
-            &self.d_v,
-            &self.d_attn_out,
-            &self.d_mlp_mid,
-            &self.d_mlp_aux,
-            &self.d_mlp_gate_up,
-            &self.d_merged,
-            &self.d_proj_mid,
-            &self.d_block,
-        ]
-        .iter()
-        .map(|buf| buf.len())
-        .sum()
-    }
-
-    /// Actual live allocations, including an oversized scatter buffer on cache hits.
-    pub fn retained_bytes(&self) -> usize {
-        self.encode_scratch_bytes() + self.d_vision_embeds.len() + self.d_vision_positions.len()
-    }
-
-    /// Releases intermediate ViT encode scratch while preserving `d_vision_embeds` and
-    /// `d_vision_positions` so multi-image concurrent uploads never overlap with ~500+ MiB of
-    /// stale ViT activations (`#1956`).
-    pub fn release_encode_scratch(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
-        if self.encode_scratch_bytes() == 0 {
-            return Ok(());
-        }
-        ops_mem::stream_sync(stream)?;
-        for buf in [
-            &mut self.d_rgb_u8,
-            &mut self.d_cu_seqlens,
-            &mut self.d_grid_hw,
-            &mut self.d_rope_cos,
-            &mut self.d_rope_sin,
-            &mut self.d_patches_fp16,
-            &mut self.d_pos_embed,
-            &mut self.d_hidden,
-            &mut self.d_normed,
-            &mut self.d_qkv,
-            &mut self.d_q,
-            &mut self.d_k,
-            &mut self.d_v,
-            &mut self.d_attn_out,
-            &mut self.d_mlp_mid,
-            &mut self.d_mlp_aux,
-            &mut self.d_mlp_gate_up,
-            &mut self.d_merged,
-            &mut self.d_proj_mid,
-            &mut self.d_block,
-        ] {
-            if !buf.is_empty() {
-                *buf = sess.alloc_buffer(0)?;
+impl VisionTowerWeights {
+    /// The dequantization workspaces the tower needs: the largest quantized layer of the patch
+    /// embedding and the blocks, and the largest of the projector.
+    pub fn dequant_bytes(&self) -> VisionDequantBytes {
+        let largest = |linears: &[&VisionLinear]| {
+            linears
+                .iter()
+                .map(|lin| lin.gemm_workspace_bytes())
+                .max()
+                .unwrap_or(0)
+        };
+        let mut linears = vec![&self.patch_embed];
+        for blk in &self.blocks {
+            linears.extend([&blk.qkv, &blk.out_proj]);
+            match &blk.mlp {
+                VisionMlpWeights::Gelu { fc1, fc2 } => linears.extend([fc1, fc2]),
+                VisionMlpWeights::SwiGlu {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    ..
+                } => linears.extend([gate_proj, up_proj, down_proj]),
             }
         }
-        Ok(())
-    }
-
-    pub fn estimated_vram_bytes(
-        cfg: &VisionTowerConfig,
-        max_patches: usize,
-        max_images: usize,
-    ) -> usize {
-        Self::estimated_vram_bytes_for(cfg, max_patches, max_images, false)
-    }
-
-    /// Estimates full `VisionWorkspace` VRAM for `max_patches` / `max_images`, including the
-    /// extra `3 * intermediate_size * 2` gated MLP buffers when `is_gated_mlp` is true.
-    pub fn estimated_vram_bytes_for(
-        cfg: &VisionTowerConfig,
-        max_patches: usize,
-        max_images: usize,
-        is_gated_mlp: bool,
-    ) -> usize {
-        let patch_dim = cfg.patch_dim();
-        let m2 = (cfg.merge_size * cfg.merge_size).max(1);
-        let max_merged = max_patches.div_ceil(m2);
-        let half_dim = cfg.head_dim / 2;
-        let mlp_mult = if is_gated_mlp { 4 } else { 1 };
-        max_patches * patch_dim
-            + (max_images + 1) * 4
-            + max_images * 8
-            + max_patches * half_dim * 8
-            + max_patches * patch_dim * 2
-            + max_patches * cfg.hidden_size * 20
-            + SPLIT_SLACK_ROWS * cfg.hidden_size * 4
-            + SPLIT_SLACK_ROWS.div_ceil(m2) * cfg.text_hidden_size * 2
-            + max_patches * cfg.intermediate_size * 2 * mlp_mult
-            + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
-            + max_merged * 4
-    }
-
-    pub fn ensure_capacity(
-        &mut self,
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        num_patches: usize,
-        num_images: usize,
-    ) -> Result<()> {
-        self.ensure_capacity_inner(sess, cfg, num_patches, num_images, None)
-    }
-
-    pub fn ensure_capacity_on_stream(
-        &mut self,
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        num_patches: usize,
-        num_images: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.ensure_capacity_inner(sess, cfg, num_patches, num_images, Some(stream))
-    }
-
-    fn ensure_capacity_inner(
-        &mut self,
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        num_patches: usize,
-        num_images: usize,
-        stream: Option<OnecatStream>,
-    ) -> Result<()> {
-        let patch_dim = cfg.patch_dim();
-        let m2 = cfg.merge_size * cfg.merge_size;
-        let num_merged = num_patches.div_ceil(m2);
-        let half_dim = cfg.head_dim / 2;
-        let hidden_bytes = num_patches * cfg.hidden_size * 2;
-        // What the ranks exchange comes in equal shares, the last one padded.
-        let gathered = num_patches + SPLIT_SLACK_ROWS;
-        let gathered_bytes = gathered * cfg.hidden_size * 2;
-        let mut synced = false;
-
-        ensure_buf_stream(
-            sess,
-            &mut self.d_rgb_u8,
-            num_patches * patch_dim,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_cu_seqlens,
-            (num_images + 1) * 4,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_grid_hw,
-            num_images * 8,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_rope_cos,
-            num_patches * half_dim * 4,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_rope_sin,
-            num_patches * half_dim * 4,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_patches_fp16,
-            num_patches * patch_dim * 2,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_pos_embed,
-            hidden_bytes,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(sess, &mut self.d_hidden, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_normed, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_qkv, hidden_bytes * 3, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_q, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_k, gathered_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_v, gathered_bytes, stream, &mut synced)?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_attn_out,
-            hidden_bytes,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_mlp_mid,
-            num_patches * cfg.intermediate_size * 2,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_merged,
-            num_merged * cfg.merged_dim() * 2,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_proj_mid,
-            num_merged * cfg.projector_hidden_size * 2,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_vision_embeds,
-            gathered.div_ceil(m2) * cfg.text_hidden_size * 2,
-            stream,
-            &mut synced,
-        )?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_vision_positions,
-            num_merged * 4,
-            stream,
-            &mut synced,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn ensure_block(
-        &mut self,
-        sess: &Session,
-        bytes: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mut synced = false;
-        ensure_buf_stream(sess, &mut self.d_block, bytes, Some(stream), &mut synced)
-    }
-
-    /// The two further buffers of a gated MLP (`VisionMlpWeights::SwiGlu`).
-    pub fn ensure_gated_mlp_capacity(
-        &mut self,
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        num_patches: usize,
-    ) -> Result<()> {
-        let mid = num_patches * cfg.intermediate_size * 2;
-        ensure_buf(sess, &mut self.d_mlp_aux, mid)?;
-        ensure_buf(sess, &mut self.d_mlp_gate_up, mid * 2)
-    }
-
-    pub fn ensure_gated_mlp_capacity_on_stream(
-        &mut self,
-        sess: &Session,
-        cfg: &VisionTowerConfig,
-        num_patches: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mid = num_patches * cfg.intermediate_size * 2;
-        let mut synced = false;
-        ensure_buf_stream(sess, &mut self.d_mlp_aux, mid, Some(stream), &mut synced)?;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_mlp_gate_up,
-            mid * 2,
-            Some(stream),
-            &mut synced,
-        )
-    }
-
-    #[inline]
-    pub fn vision_embeds_len(&self) -> usize {
-        self.d_vision_embeds.len()
-    }
-
-    #[inline]
-    pub fn vision_embeds_ptr(&self) -> DevicePtr {
-        DevicePtr::from_buf(&self.d_vision_embeds)
-    }
-
-    #[inline]
-    pub fn vision_embeds_mut_ptr(&self) -> DeviceMutPtr {
-        DeviceMutPtr::from_buf(&self.d_vision_embeds)
-    }
-
-    #[inline]
-    pub fn vision_positions_ptr(&self) -> DevicePtr {
-        DevicePtr::from_buf(&self.d_vision_positions)
-    }
-
-    /// Ensures `d_vision_embeds` holds at least `num_merged * text_hidden * 2` bytes.
-    pub fn ensure_vision_embeds_capacity(
-        &mut self,
-        sess: &Session,
-        num_merged: usize,
-        text_hidden: usize,
-    ) -> Result<()> {
-        let needed = num_merged
-            .checked_mul(text_hidden)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| anyhow::anyhow!("vision embed byte size overflow"))?;
-        ensure_buf(sess, &mut self.d_vision_embeds, needed)
-    }
-
-    pub fn ensure_vision_embeds_capacity_on_stream(
-        &mut self,
-        sess: &Session,
-        num_merged: usize,
-        text_hidden: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let needed = num_merged
-            .checked_mul(text_hidden)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| anyhow::anyhow!("vision embed byte size overflow"))?;
-        let mut synced = false;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_vision_embeds,
-            needed,
-            Some(stream),
-            &mut synced,
-        )
-    }
-
-    /// Uploads host-cached FP16 vision embeddings (`[num_merged * text_hidden]` u16) to GPU.
-    pub fn upload_vision_embeds(
-        &mut self,
-        sess: &Session,
-        embeds_fp16: &[u16],
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let needed = embeds_fp16
-            .len()
-            .checked_mul(2)
-            .ok_or_else(|| anyhow::anyhow!("vision embed upload byte size overflow"))?;
-        let mut synced = false;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_vision_embeds,
-            needed,
-            Some(stream),
-            &mut synced,
-        )?;
-        ops_mem::memcpy_h2d_slice_async(
-            DeviceMutPtr::from_buf(&self.d_vision_embeds),
-            embeds_fp16,
-            stream,
-        )
-    }
-
-    pub fn ensure_vision_positions_capacity(&mut self, sess: &Session, count: usize) -> Result<()> {
-        ensure_buf(sess, &mut self.d_vision_positions, count * 4)
-    }
-
-    pub fn upload_vision_positions(
-        &mut self,
-        sess: &Session,
-        positions: &[i32],
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mut synced = false;
-        ensure_buf_stream(
-            sess,
-            &mut self.d_vision_positions,
-            positions.len() * 4,
-            Some(stream),
-            &mut synced,
-        )?;
-        ops_mem::memcpy_h2d_slice_async(
-            DeviceMutPtr::from_buf(&self.d_vision_positions),
-            positions,
-            stream,
-        )
-    }
-}
-
-fn ensure_buf(sess: &Session, slot: &mut DeviceBuffer, needed_bytes: usize) -> Result<()> {
-    let mut synced = false;
-    ensure_buf_stream(sess, slot, needed_bytes, None, &mut synced)
-}
-
-fn ensure_buf_stream(
-    sess: &Session,
-    slot: &mut DeviceBuffer,
-    needed_bytes: usize,
-    stream: Option<OnecatStream>,
-    synced: &mut bool,
-) -> Result<()> {
-    if slot.len() < needed_bytes {
-        // Release existing non-empty allocation before allocating its replacement so peak VRAM
-        // never holds old + new buffers simultaneously while growing (`#1956`).
-        if !slot.is_empty() {
-            if let Some(s) = stream
-                && !*synced
-            {
-                ops_mem::stream_sync(s)?;
-                *synced = true;
-            }
-            *slot = sess.alloc_buffer(0)?;
+        VisionDequantBytes {
+            blocks: largest(&linears),
+            projector: largest(&self.projector.linears()),
         }
-        *slot = sess.alloc_buffer(needed_bytes)?;
     }
-    Ok(())
+
+    /// Whether the projector is the gated merger (which sizes the workspace differently).
+    pub fn has_gated_merger(&self) -> bool {
+        self.projector.is_gated()
+    }
 }

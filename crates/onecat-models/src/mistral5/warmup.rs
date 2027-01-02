@@ -12,7 +12,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_free_vram,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::types::{Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank};
 use super::{MIN_FREE_AFTER_DOWN_REP, estimate_down_rep_bytes, qpn8_qpn4_bytes};

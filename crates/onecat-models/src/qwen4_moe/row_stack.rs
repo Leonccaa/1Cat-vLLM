@@ -9,8 +9,7 @@
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16StackDesc, OnecatStream, Session};
-
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::linear::linear_forward_m8_or_fast;
 use super::shared::Qwen4ExecView;

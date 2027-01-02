@@ -12,7 +12,7 @@ use onecat_ops::{
     OnecatSpecDraftPrepDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::DeepseekV41Rank;
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_RING_LEN, DSV41_RMS_EPS, linear_forward_fast};

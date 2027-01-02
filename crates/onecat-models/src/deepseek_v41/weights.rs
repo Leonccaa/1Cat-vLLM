@@ -15,7 +15,7 @@ use onecat_weights::{
     SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::EngramChannel;
 use super::engram::load_engram_gpu_weights;

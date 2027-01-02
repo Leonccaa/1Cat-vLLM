@@ -102,7 +102,7 @@ use onecat_ops::{
 use onecat_plan::{AccelerationProfile, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// Shared immutable rank/plan context carried by model runners.
 #[derive(Debug, Clone)]

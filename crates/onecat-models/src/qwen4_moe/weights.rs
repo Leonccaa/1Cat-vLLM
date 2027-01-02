@@ -8,8 +8,8 @@ use onecat_plan::{LayerKind, ModelConfig, QWEN4_EXPERT_SCALES};
 use onecat_weights::WeightArena;
 use onecat_weights::nvfp4_layout::require_expert_scales;
 
-use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed};
+use onecat_weights::LinearWeight;
 
 use super::types::{
     HcWeights, MoeExpertFormat, MoeExpertsWeights, MoeOrDenseMlp, QsaIndexerWeights,

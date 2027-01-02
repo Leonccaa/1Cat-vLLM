@@ -15,11 +15,11 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{
     DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
 };
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::types::{
     FullAttnLayerWeights, GdnBaProj, GdnLayerWeights, GdnQkvzProj, Qwen35ExecView,

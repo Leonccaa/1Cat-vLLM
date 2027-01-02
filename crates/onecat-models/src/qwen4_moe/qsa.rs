@@ -12,7 +12,7 @@ use onecat_ops::{
     attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;

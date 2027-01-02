@@ -14,7 +14,7 @@ use onecat_ops::{
 };
 use tracing::{info, warn};
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::require_comm;
 

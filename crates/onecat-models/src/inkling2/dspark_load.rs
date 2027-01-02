@@ -15,11 +15,11 @@ use onecat_plan::SM70ExecutionPlan;
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{
     DenseMlpWeights, PagedKvArena, get_tensor_any, get_tensor_opt_any, resolve_dense_mlp,
     resolve_linear,
 };
+use onecat_weights::LinearWeight;
 
 use super::dspark_markov::RnnMarkovHead;
 

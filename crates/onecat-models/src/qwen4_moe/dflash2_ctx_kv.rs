@@ -17,8 +17,8 @@ use onecat_ops::{
     OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::{PagedKvArena, require_comm};
+use onecat_weights::LinearWeight;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};

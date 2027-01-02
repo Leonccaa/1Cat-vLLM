@@ -10,11 +10,11 @@
 use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::tensor as ops_tensor;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream};
+use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream};
 use onecat_weights::WeightArena;
 
 use crate::tower_types::{
-    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights,
+    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionQkNormWeights,
 };
 
 /// What one block of the copy kernel takes.
@@ -78,9 +78,9 @@ impl BlockFetch {
     }
 
     /// Once, before the first `fetch` into `scratch`.
-    pub(crate) fn prepare(&self, scratch: &DeviceBuffer, stream: OnecatStream) -> Result<()> {
+    pub(crate) fn prepare(&self, scratch: &DeviceView, stream: OnecatStream) -> Result<()> {
         let zeros = vec![0i32; self.ids / 4];
-        ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(scratch), &zeros, stream)
+        ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from(scratch), &zeros, stream)
     }
 
     /// Copies block `i` over the one before it. Returns `kept` as it lies there.
@@ -88,11 +88,11 @@ impl BlockFetch {
         &self,
         i: usize,
         kept: &VisionBlockWeights,
-        scratch: &DeviceBuffer,
+        scratch: &DeviceView,
         stream: OnecatStream,
     ) -> Result<VisionBlockWeights> {
         let (from, bytes) = self.blocks[i];
-        let zeros = DevicePtr::from_buf(scratch);
+        let zeros = DevicePtr::from(scratch);
         let mut at = 0;
         for row in [ROW, TAIL] {
             let rows = (bytes - at) / row;
@@ -100,7 +100,7 @@ impl BlockFetch {
             ops_tensor::gather_rows_fp16(
                 from.byte_add(at),
                 zeros,
-                DeviceMutPtr::from_buf_offset(scratch, self.ids + at),
+                DeviceMutPtr::from(scratch).byte_add(self.ids + at),
                 rows as i32,
                 1,
                 (row / 2) as i32,
@@ -111,7 +111,7 @@ impl BlockFetch {
         Ok(moved(
             kept,
             from,
-            DevicePtr::from_buf_offset(scratch, self.ids),
+            DevicePtr::from(scratch).byte_add(self.ids),
         ))
     }
 }
@@ -124,13 +124,17 @@ fn moved(block: &VisionBlockWeights, from: DevicePtr, to: DevicePtr) -> VisionBl
         beta: n.beta.map(at),
     };
     let linear = |l: &VisionLinear| VisionLinear {
-        weight: at(l.weight),
+        weight: l.weight.rebased(at),
         bias: l.bias.map(at),
-        ..*l
     };
     VisionBlockWeights {
         norm1: norm(&block.norm1),
         qkv: linear(&block.qkv),
+        qk_norm: block.qk_norm.map(|n| VisionQkNormWeights {
+            q: at(n.q),
+            k: at(n.k),
+            ..n
+        }),
         out_proj: linear(&block.out_proj),
         norm2: norm(&block.norm2),
         mlp: match &block.mlp {
@@ -142,10 +146,12 @@ fn moved(block: &VisionBlockWeights, from: DevicePtr, to: DevicePtr) -> VisionBl
                 gate_proj,
                 up_proj,
                 down_proj,
+                limit,
             } => VisionMlpWeights::SwiGlu {
                 gate_proj: linear(gate_proj),
                 up_proj: linear(up_proj),
                 down_proj: linear(down_proj),
+                limit: *limit,
             },
         },
     }
@@ -153,6 +159,8 @@ fn moved(block: &VisionBlockWeights, from: DevicePtr, to: DevicePtr) -> VisionBl
 
 #[cfg(test)]
 mod tests {
+    use onecat_weights::LinearWeight;
+
     use super::*;
 
     fn at(address: usize) -> DevicePtr {
@@ -188,12 +196,7 @@ mod tests {
 
     #[test]
     fn a_fetched_block_keeps_its_layout() {
-        let linear = |w: usize, b: Option<usize>| VisionLinear {
-            weight: at(w),
-            bias: b.map(at),
-            out_features: 7,
-            in_features: 5,
-        };
+        let linear = |w: usize, b: Option<usize>| VisionLinear::fp16(at(w), b.map(at), 7, 5);
         let norm = |g: usize| VisionLayerNormWeights {
             gamma: at(g),
             beta: Some(at(g + 0x10)),
@@ -201,6 +204,11 @@ mod tests {
         let block = VisionBlockWeights {
             norm1: norm(0x5000),
             qkv: linear(0x5100, Some(0x5200)),
+            qk_norm: Some(VisionQkNormWeights {
+                q: at(0x5900),
+                k: at(0x5a00),
+                eps: 1e-6,
+            }),
             out_proj: linear(0x5300, None),
             norm2: norm(0x5400),
             mlp: VisionMlpWeights::Gelu {
@@ -211,11 +219,20 @@ mod tests {
         let m = moved(&block, at(0x5000), at(0x2_0000));
         assert_eq!(m.norm1.gamma.as_ptr() as usize, 0x2_0000);
         assert_eq!(m.qkv.bias.unwrap().as_ptr() as usize, 0x2_0200);
-        assert_eq!((m.qkv.out_features, m.qkv.in_features), (7, 5));
+        assert_eq!(
+            (m.qkv.weight.out_features(), m.qkv.weight.in_features()),
+            (7, 5)
+        );
+        let qk = m.qk_norm.unwrap();
+        assert_eq!(qk.q.as_ptr() as usize, 0x2_0900);
+        assert_eq!(qk.k.as_ptr() as usize, 0x2_0a00);
         assert!(m.out_proj.bias.is_none());
         let VisionMlpWeights::Gelu { fc2, .. } = m.mlp else {
             panic!("another MLP");
         };
-        assert_eq!(fc2.weight.as_ptr() as usize, 0x2_0700);
+        let LinearWeight::Fp16 { weight, .. } = fc2.weight else {
+            panic!("another format");
+        };
+        assert_eq!(weight.as_ptr() as usize, 0x2_0700);
     }
 }

@@ -14,10 +14,10 @@ use onecat_plan::{LayerKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::warn;
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::prepack_fp8_qpn8_in_place;
 use crate::blocks::dflash2::has_dflash2_weights;
 use crate::blocks::{DenseMlpWeights, resolve_dense_mlp, resolve_linear_lm_head};
+use onecat_weights::LinearWeight;
 
 use super::types::{
     AttnBlockWeights, DecoderLayerWeights, FullAttnLayerWeights, FullAttnQkvProj, GdnBaProj,

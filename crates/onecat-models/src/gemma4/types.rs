@@ -10,8 +10,8 @@ use onecat_ops::{DevicePtr, OnecatQuantLayout};
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::DenseMlpWeights;
+use onecat_weights::LinearWeight;
 
 /// Attention layer geometry class in Gemma 4 (`sliding_attention` vs `full_attention`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -14,8 +14,8 @@ use onecat_plan::{ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::{LoadedTensor, WeightArena};
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
+use onecat_weights::LinearWeight;
 
 use super::types::{
     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,

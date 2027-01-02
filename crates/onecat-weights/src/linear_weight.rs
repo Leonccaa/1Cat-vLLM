@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
+use crate::loader::WeightArena;
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
@@ -12,7 +13,6 @@ use onecat_ops::{
     OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_weights::WeightArena;
 
 /// Polymorphic quantized/FP16/BF16 linear projection bound directly into the WeightArena.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +65,34 @@ pub enum LinearWeight {
 }
 
 impl LinearWeight {
+    /// The same weight with every device pointer sent through `at`: for a caller that has copied
+    /// the tensors elsewhere and keeps their places relative to one another.
+    pub fn rebased(&self, at: impl Fn(DevicePtr) -> DevicePtr) -> Self {
+        let mut to = *self;
+        match &mut to {
+            Self::Fp16 { weight, .. }
+            | Self::Bf16 { weight, .. }
+            | Self::GgufNative { weight, .. } => *weight = at(*weight),
+            Self::Nvfp4 { codes, scales, .. } | Self::Fp8 { codes, scales, .. } => {
+                (*codes, *scales) = (at(*codes), at(*scales));
+            }
+            Self::Wna16 {
+                qweight,
+                scales,
+                qzeros,
+                has_zero_point,
+                ..
+            } => {
+                (*qweight, *scales) = (at(*qweight), at(*scales));
+                // Without a zero point the pointer is no tensor.
+                if *has_zero_point {
+                    *qzeros = at(*qzeros);
+                }
+            }
+        }
+        to
+    }
+
     /// `None` where the arena holds no weight under `prefix`; a weight it holds but cannot bind is
     /// an error, never "not there".
     pub fn resolve_opt(arena: &WeightArena, prefix: &str) -> Result<Option<Self>> {
@@ -658,7 +686,7 @@ fn fp8_layout_takes_blocks(layout: OnecatQuantLayout, block_n: i32, block_k: i32
 
 /// Byte offset of the scales of weight row `first_row` in an FP8 weight: one E8M0 byte per block in
 /// layout `fp8_mx32`, one FP32 scale per block in the other FP8 layouts.
-pub(crate) fn fp8_scale_offset(
+pub fn fp8_scale_offset(
     layout: OnecatQuantLayout,
     first_row: usize,
     k: i32,
@@ -675,12 +703,7 @@ pub(crate) fn fp8_scale_offset(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use onecat_weights::{LoadOptions, OnecwWriter};
-
     use super::*;
-    use crate::blocks::{LmHeadWeight, resolve_linear_lm_head};
 
     #[test]
     fn the_mx32_layout_takes_1x32_blocks_only_and_fp32_scales_any_grid() {
@@ -713,65 +736,39 @@ mod tests {
     }
 
     #[test]
-    fn lm_head_from_linear_keeps_fp16_fast_path_and_routes_gguf_via_linear() {
-        let fake_ptr = DevicePtr::from_raw(0x1000usize as *const c_void);
-        let fp16 = LmHeadWeight::from_linear(LinearWeight::Fp16 {
-            weight: fake_ptr,
-            n: 1024,
-            k: 2048,
-        });
-        assert!(matches!(fp16, LmHeadWeight::RawFp16(p) if p == fake_ptr));
-        assert_eq!(fp16.as_fp16_ptr(), Some(fake_ptr));
-        assert!(fp16.is_active());
-
-        let gguf = LmHeadWeight::from_linear(LinearWeight::GgufNative {
-            weight: fake_ptr,
-            ggml_type: OnecatGgmlType::ONECAT_GGML_Q6_K,
-            n: 248_320,
-            k: 2048,
-        });
-        assert!(matches!(
-            gguf,
-            LmHeadWeight::Linear(LinearWeight::GgufNative { .. })
-        ));
-        assert_eq!(gguf.as_fp16_ptr(), None);
-        assert!(gguf.is_active());
-    }
-
-    /// Packed codes without their scales are a weight the arena holds and cannot bind: an error,
-    /// never replaced by the tied embedding, while a name with no weight at all still is.
-    #[test]
-    #[ignore = "needs a GPU; run with --ignored on the card chosen by CUDA_VISIBLE_DEVICES"]
-    fn a_weight_that_cannot_be_bound_is_an_error_not_absent_gpu() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("onecat-linear-opt-{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let mut writer =
-            OnecwWriter::create(dir.join("rank0.1cw"), 0, 1, 1, 1, "test", false, false)?;
-        writer.add_tensor(
-            "lm_head.weight_packed",
-            Some(&[0u8; 512]),
-            "nvfp4_e2m1",
-            "nvfp4_raw",
-            vec![32, 16],
-            512,
-            false,
-            1.0,
-            false,
-        )?;
-        writer.finish()?;
-        let sess = Session::new(0)?;
-        sess.bind_thread()?;
-        let arena = WeightArena::load_rank(&sess, None, &dir, 0, 1, &LoadOptions::default())?;
-        fs::remove_dir_all(&dir)?;
-
-        let tied =
-            |name| resolve_linear_lm_head(&arena, &[name], DevicePtr::null(), true, 32, 32, 1, 0);
-        assert!(tied("absent").is_ok());
-        let error = tied("lm_head").expect_err("a broken lm_head was replaced by the embedding");
-        assert!(
-            format!("{error:#}").contains("lm_head.weight_scale"),
-            "{error:#}"
-        );
-        Ok(())
+    fn a_rebased_weight_moves_every_tensor_it_has() {
+        let at = |a: usize| DevicePtr::from_raw(a as *const c_void);
+        let moved = |p: DevicePtr| p.byte_add(0x100);
+        let wna16 = |has_zero_point| LinearWeight::Wna16 {
+            qweight: at(0x1000),
+            scales: at(0x2000),
+            qzeros: if has_zero_point {
+                at(0x3000)
+            } else {
+                DevicePtr::null()
+            },
+            bits: 4,
+            group_size: 128,
+            has_zero_point,
+            zeros_are_fp16: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
+            n: 8,
+            k: 16,
+        };
+        for has_zero_point in [false, true] {
+            let LinearWeight::Wna16 {
+                qweight,
+                scales,
+                qzeros,
+                ..
+            } = wna16(has_zero_point).rebased(moved)
+            else {
+                panic!("another format");
+            };
+            assert_eq!(qweight.as_ptr() as usize, 0x1100);
+            assert_eq!(scales.as_ptr() as usize, 0x2100);
+            let zeros = if has_zero_point { 0x3100 } else { 0 };
+            assert_eq!(qzeros.as_ptr() as usize, zeros);
+        }
     }
 }

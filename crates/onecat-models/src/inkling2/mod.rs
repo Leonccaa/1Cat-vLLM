@@ -239,7 +239,7 @@ impl Inkling2Rank {
         // All-Fixed-First: allocate LM head, VisionBridge, AttnRes stack, and all activation /
         // workspace scratch buffers BEFORE measuring live VRAM for KV + SWA rings.
         let lm_head_fp16_ptr = match resolved.lm_head {
-            crate::LinearWeight::Fp16 { weight, .. } => Some(weight),
+            onecat_weights::LinearWeight::Fp16 { weight, .. } => Some(weight),
             _ => None,
         };
         let lm_head = UnifiedLmHead::new(

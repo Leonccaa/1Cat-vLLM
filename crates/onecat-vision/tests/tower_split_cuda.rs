@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-//! A picture batch shared by four GPUs gives the bits of a run on one.
+//! A picture batch shared by four GPUs gives the bits of a run on one, with the tower of the Qwen
+//! checkpoints and with q/k norm, SwiGLU, the gated merger and row chunks.
 use std::sync::Barrier;
 use std::time::Instant;
 
 use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Session, mem};
 use onecat_vision::{
-    PreprocessConfig, RgbImage, VisionBlockWeights, VisionLayerNormWeights, VisionLinear,
-    VisionMlpWeights, VisionPosEmbed, VisionTower, VisionTowerConfig, VisionTowerWeights,
-    VisionWorkspace, prepare_vision_batch,
+    PreprocessConfig, RgbImage, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
+    VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionPosEmbed, VisionProjector,
+    VisionQkNormWeights, VisionTower, VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
+    prepare_vision_batch,
 };
 use onecat_weights::f32_to_f16;
 
@@ -53,12 +55,12 @@ impl Weights<'_> {
     }
 
     fn linear(&mut self, inp: usize, out: usize) -> Result<VisionLinear> {
-        Ok(VisionLinear {
-            weight: self.fill(inp * out, 0.0, 2.0 / (inp as f32).sqrt())?,
-            bias: Some(self.fill(out, 0.0, 0.1)?),
-            out_features: out as i32,
-            in_features: inp as i32,
-        })
+        Ok(VisionLinear::fp16(
+            self.fill(inp * out, 0.0, 2.0 / (inp as f32).sqrt())?,
+            Some(self.fill(out, 0.0, 0.1)?),
+            out as i32,
+            inp as i32,
+        ))
     }
 
     fn norm(&mut self, n: usize) -> Result<VisionLayerNormWeights> {
@@ -69,7 +71,10 @@ impl Weights<'_> {
     }
 }
 
-fn config() -> VisionTowerConfig {
+/// Rows per chunk of the gated tower: the ranks' shares and the batch end inside a chunk.
+const CHUNK: usize = 96;
+
+fn config(gated: bool) -> VisionTowerConfig {
     VisionTowerConfig {
         hidden_size: 1152,
         intermediate_size: 4304,
@@ -90,25 +95,66 @@ fn config() -> VisionTowerConfig {
         image_std: [0.5; 3],
         min_pixels: 64 * 32 * 32,
         max_pixels: 4096 * 32 * 32,
+        rows_per_chunk: if gated { CHUNK } else { VISION_ROWS_UNCHUNKED },
     }
 }
 
-fn tower(w: &mut Weights<'_>) -> Result<VisionTower> {
-    let c = config();
+/// `gated`: q/k norm, clamped SwiGLU blocks and the gated merger; otherwise GELU blocks and the
+/// GELU projector.
+fn tower(w: &mut Weights<'_>, gated: bool) -> Result<VisionTower> {
+    let c = config(gated);
     let blocks = (0..c.num_layers)
         .map(|_| {
+            let mlp = if gated {
+                VisionMlpWeights::SwiGlu {
+                    gate_proj: w.linear(c.hidden_size, c.intermediate_size)?,
+                    up_proj: w.linear(c.hidden_size, c.intermediate_size)?,
+                    down_proj: w.linear(c.intermediate_size, c.hidden_size)?,
+                    limit: 4.0,
+                }
+            } else {
+                VisionMlpWeights::Gelu {
+                    fc1: w.linear(c.hidden_size, c.intermediate_size)?,
+                    fc2: w.linear(c.intermediate_size, c.hidden_size)?,
+                }
+            };
+            let qk_norm = if gated {
+                Some(VisionQkNormWeights {
+                    q: w.fill(c.head_dim, 1.0, 0.2)?,
+                    k: w.fill(c.head_dim, 1.0, 0.2)?,
+                    eps: c.layer_norm_eps,
+                })
+            } else {
+                None
+            };
             Ok(VisionBlockWeights {
                 norm1: w.norm(c.hidden_size)?,
                 qkv: w.linear(c.hidden_size, 3 * c.hidden_size)?,
+                qk_norm,
                 out_proj: w.linear(c.hidden_size, c.hidden_size)?,
                 norm2: w.norm(c.hidden_size)?,
-                mlp: VisionMlpWeights::Gelu {
-                    fc1: w.linear(c.hidden_size, c.intermediate_size)?,
-                    fc2: w.linear(c.intermediate_size, c.hidden_size)?,
-                },
+                mlp,
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let projector = if gated {
+        let (text, wide) = (c.text_hidden_size, c.projector_hidden_size);
+        VisionProjector::GatedMerger(Box::new(VisionGatedMerger {
+            downsample: w.linear(c.merged_dim(), text)?,
+            proj: w.linear(text, text)?,
+            norm: w.norm(text)?,
+            gate_proj: w.linear(text, wide)?,
+            up_proj: w.linear(text, wide)?,
+            down_proj: w.linear(wide, text)?,
+            norm_eps: c.layer_norm_eps,
+            limit: 4.0,
+        }))
+    } else {
+        VisionProjector::GeluMlp {
+            fc1: w.linear(c.merged_dim(), c.projector_hidden_size)?,
+            fc2: w.linear(c.projector_hidden_size, c.text_hidden_size)?,
+        }
+    };
     let mut table: Vec<u16> = (0..65_537).map(|_| f32_to_f16(w.noise.next())).collect();
     table = table
         .into_iter()
@@ -124,8 +170,7 @@ fn tower(w: &mut Weights<'_>) -> Result<VisionTower> {
         )?),
         blocks,
         post_norm: Some(w.norm(c.hidden_size)?),
-        projector_fc1: w.linear(c.merged_dim(), c.projector_hidden_size)?,
-        projector_fc2: w.linear(c.projector_hidden_size, c.text_hidden_size)?,
+        projector,
     };
     VisionTower::new(c, weights)
 }
@@ -144,8 +189,8 @@ type Encoded = (Vec<u16>, f64, Rank);
 /// One GPU's session and its end of the group.
 type Rank = (Session, Option<Comm>);
 
-fn encode(ranks: Vec<Rank>, images: &[RgbImage]) -> Result<Vec<Encoded>> {
-    let pre: PreprocessConfig = config().preprocess_config();
+fn encode(ranks: Vec<Rank>, images: &[RgbImage], gated: bool) -> Result<Vec<Encoded>> {
+    let pre: PreprocessConfig = config(gated).preprocess_config();
     let gate = Barrier::new(ranks.len());
     std::thread::scope(|s| {
         let runs: Vec<_> = ranks
@@ -160,7 +205,7 @@ fn encode(ranks: Vec<Rank>, images: &[RgbImage]) -> Result<Vec<Encoded>> {
                         noise: Noise(11),
                         held: Vec::new(),
                     };
-                    let vt = tower(&mut w)?;
+                    let vt = tower(&mut w, gated)?;
                     let mut ws = VisionWorkspace::empty(&sess)?;
                     let batch = prepare_vision_batch(images, pre)?;
                     vt.ensure_batch_capacity(
@@ -174,8 +219,15 @@ fn encode(ranks: Vec<Rank>, images: &[RgbImage]) -> Result<Vec<Encoded>> {
                     for _ in 0..3 {
                         gate.wait();
                         let t = Instant::now();
-                        let p =
-                            vt.encode_prepared(&sess, comm.as_ref(), &mut ws, &batch, stream)?;
+                        let target = vt.encode_target(&ws, &batch);
+                        let p = vt.encode_prepared(
+                            &sess,
+                            comm.as_ref(),
+                            &mut ws,
+                            &batch,
+                            target,
+                            stream,
+                        )?;
                         mem::stream_sync(stream)?;
                         ms = t.elapsed().as_secs_f64() * 1e3;
                         host = mem::read_device_vec::<u16>(
@@ -198,9 +250,7 @@ fn slowest(runs: &[Encoded]) -> f64 {
     runs.iter().map(|r| r.1).fold(0.0, f64::max)
 }
 
-#[test]
-#[ignore = "requires four SM70 GPUs with NVLink"]
-fn four_ranks_encode_the_bits_of_one() -> Result<()> {
+fn four_ranks_match_one(gated: bool) -> Result<()> {
     let sessions = (0..RANKS as i32)
         .map(Session::new)
         .collect::<Result<Vec<_>, _>>()?;
@@ -219,8 +269,8 @@ fn four_ranks_encode_the_bits_of_one() -> Result<()> {
     ];
     for set in sets {
         let images: Vec<RgbImage> = set.iter().map(|&(w, h)| picture(w, h)).collect();
-        let one = encode(vec![(Session::new(0)?, None)], &images)?;
-        let four = encode(std::mem::take(&mut ranks), &images)?;
+        let one = encode(vec![(Session::new(0)?, None)], &images, gated)?;
+        let four = encode(std::mem::take(&mut ranks), &images, gated)?;
         println!(
             "{set:?}: one GPU {:.1} ms, four {:.1} ms",
             slowest(&one),
@@ -241,4 +291,16 @@ fn four_ranks_encode_the_bits_of_one() -> Result<()> {
         ranks = four.into_iter().map(|r| r.2).collect();
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires four SM70 GPUs with NVLink"]
+fn four_ranks_encode_the_bits_of_one() -> Result<()> {
+    four_ranks_match_one(false)
+}
+
+#[test]
+#[ignore = "requires four SM70 GPUs with NVLink"]
+fn four_ranks_encode_the_bits_of_one_with_a_gated_tower_in_chunks() -> Result<()> {
+    four_ranks_match_one(true)
 }

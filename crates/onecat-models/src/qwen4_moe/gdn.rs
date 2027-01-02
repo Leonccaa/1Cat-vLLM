@@ -13,9 +13,9 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::StepInput;
 use crate::blocks::RecurrentPart;
+use onecat_weights::LinearWeight;
 
 use super::Qwen4MoeRank;
 use super::linear::linear_forward_fast;

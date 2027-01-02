@@ -4,7 +4,7 @@
 
 use onecat_ops::{Comm, DeviceBuffer, DevicePtr};
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// Architectural constants for GLM-5.4 (`GlmLoopForConditionalGeneration`).
 pub const GLM_RMS_EPS: f32 = 1e-5;

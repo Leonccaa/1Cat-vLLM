@@ -16,7 +16,7 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::lm_head::UnifiedLmHead;
 use super::{is_unsupported, require_comm};

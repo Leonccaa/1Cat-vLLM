@@ -17,8 +17,8 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::decode_rows::{
     ActivatedRows, decode_rows_fit, decode_rows_stack, forward_decode_rows,

@@ -23,7 +23,7 @@ use onecat_ops::{
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy};
 use tracing::warn;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::lm_head_quant::{
     BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight,

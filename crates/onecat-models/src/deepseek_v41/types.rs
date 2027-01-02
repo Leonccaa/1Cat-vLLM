@@ -12,9 +12,8 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatQuantLayout,
     OnecatStream, PinnedBuf, Session,
 };
-use onecat_weights::WeightArena;
+use onecat_weights::{LinearWeight, WeightArena};
 
-use crate::LinearWeight;
 use crate::blocks::{BucketedGraphRunner, SlotClaim, SlotRing};
 
 use super::engram::EngramGpuWeights;

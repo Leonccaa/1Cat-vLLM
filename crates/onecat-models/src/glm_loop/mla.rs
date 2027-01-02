@@ -16,8 +16,8 @@ use onecat_ops::{
     OnecatQuantLayout, OnecatRmsNormDesc, OnecatStream, Session, stream_wait_event,
 };
 
-use crate::LinearWeight;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::GlmLoopRank;
 use super::types::{
