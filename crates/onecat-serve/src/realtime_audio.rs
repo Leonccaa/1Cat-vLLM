@@ -244,9 +244,11 @@ pub async fn resolve_committed_audio_transcript(
                     lang = tr.language.as_deref().unwrap_or("?"),
                     no_speech_prob = format!("{:.3}", tr.no_speech_prob),
                     decode_ms = format!("{decode_ms:.1}"),
-                    transcript = %tr.text,
+                    transcript_bytes = tr.text.len(),
                     "transcribed realtime audio on GPU Whisper-v3-turbo"
                 );
+                // What a user says is not logged by default.
+                tracing::debug!(session_id, transcript = %tr.text, "realtime transcript");
                 if tr.text.is_empty()
                     || is_short_clip_noise_hallucination(&tr.text, audio_feat.duration_secs)
                 {

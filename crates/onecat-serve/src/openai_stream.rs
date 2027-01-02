@@ -254,8 +254,14 @@ impl ChatSseDriver {
                     model = %self.model,
                     finish = ?fr,
                     matched_stop = ?matched_stop,
-                    output = %bounded_preview(&self.output_preview, OUTPUT_PREVIEW_MAX_BYTES),
+                    completion_tokens = self.completion_tokens,
                     "model emitted a malformed tool call; no complete call was produced"
+                );
+                // What a model answers belongs to the client, so it is not logged by default.
+                tracing::debug!(
+                    req_id = %self.req_id,
+                    output = %bounded_preview(&self.output_preview, OUTPUT_PREVIEW_MAX_BYTES),
+                    "output with the malformed tool call"
                 );
                 let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
                 if self.defer_tool_error {

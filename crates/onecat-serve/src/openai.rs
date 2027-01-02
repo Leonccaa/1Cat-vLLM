@@ -360,8 +360,14 @@ pub async fn chat_completions_handler(
                 model = %model,
                 finish = ?finish,
                 matched_stop = ?item.matched_stop.as_deref(),
-                output = %bounded_preview(&item.full_text, 2048),
+                completion_tokens = comp_tokens,
                 "model emitted a malformed tool call; no complete call was produced"
+            );
+            // What a model answers belongs to the client, so it is not logged by default.
+            tracing::debug!(
+                req_id = %req_id,
+                output = %bounded_preview(&item.full_text, 2048),
+                "output with the malformed tool call"
             );
             finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
             guard.finish_err();
