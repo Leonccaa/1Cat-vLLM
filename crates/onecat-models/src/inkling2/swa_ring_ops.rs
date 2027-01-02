@@ -47,61 +47,39 @@ pub(crate) fn ring_tail_runs(
     [(ring_base + ring_off, 0, first), (ring_base, first, second)]
 }
 
-/// Copies `num_blks` contiguous blocks across every layer from `src[src_blk..]` to `dst[dst_blk..]`.
-pub(crate) fn copy_kv_blocks_d2d(
+/// Copies the runs of one tail across every layer, all of it in one launch or two. A run is `(src block, dst
+/// block, blocks)`.
+pub(crate) fn copy_kv_runs_d2d(
     src: &PagedKvArena,
-    src_blk: usize,
     dst: &PagedKvArena,
-    dst_blk: usize,
-    num_blks: usize,
+    runs: [(usize, usize, usize); 2],
     stream: OnecatStream,
 ) -> Result<()> {
-    if num_blks == 0 {
-        return Ok(());
-    }
-    let data_bytes = num_blks * src.data_bytes_per_block;
-    let scale_bytes = num_blks * src.scale_bytes_per_block;
-    let src_data_off = src_blk * src.data_bytes_per_block;
-    let dst_data_off = dst_blk * dst.data_bytes_per_block;
-    let src_scale_off = src_blk * src.scale_bytes_per_block;
-    let dst_scale_off = dst_blk * dst.scale_bytes_per_block;
+    let mut spans = Vec::with_capacity(src.layers.len() * 8);
+    let mut add = |to: &DeviceBuffer, from: &DeviceBuffer, to_block: usize, of_block: usize| {
+        for (src_blk, dst_blk, blocks) in runs {
+            if blocks * of_block > 0 {
+                spans.push((
+                    DeviceMutPtr::from_buf_offset(to, dst_blk * to_block),
+                    DevicePtr::from_buf_offset(from, src_blk * of_block),
+                    blocks * of_block,
+                ));
+            }
+        }
+    };
+    let [to_data, of_data] = [dst.data_bytes_per_block, src.data_bytes_per_block];
+    let [to_scale, of_scale] = [dst.scale_bytes_per_block, src.scale_bytes_per_block];
     for (sl, dl) in src.layers.iter().zip(dst.layers.iter()) {
-        if data_bytes > 0 {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&dl.k_cache, dst_data_off),
-                DevicePtr::from_buf_offset(&sl.k_cache, src_data_off),
-                data_bytes,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&dl.v_cache, dst_data_off),
-                DevicePtr::from_buf_offset(&sl.v_cache, src_data_off),
-                data_bytes,
-                stream,
-            )?;
+        add(&dl.k_cache, &sl.k_cache, to_data, of_data);
+        add(&dl.v_cache, &sl.v_cache, to_data, of_data);
+        if let (Some(sk), Some(dk)) = (sl.k_scales.as_ref(), dl.k_scales.as_ref()) {
+            add(dk, sk, to_scale, of_scale);
         }
-        if scale_bytes > 0
-            && let (Some(sk), Some(dk)) = (sl.k_scales.as_ref(), dl.k_scales.as_ref())
-        {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(dk, dst_scale_off),
-                DevicePtr::from_buf_offset(sk, src_scale_off),
-                scale_bytes,
-                stream,
-            )?;
-        }
-        if scale_bytes > 0
-            && let (Some(sv), Some(dv)) = (sl.v_scales.as_ref(), dl.v_scales.as_ref())
-        {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(dv, dst_scale_off),
-                DevicePtr::from_buf_offset(sv, src_scale_off),
-                scale_bytes,
-                stream,
-            )?;
+        if let (Some(sv), Some(dv)) = (sl.v_scales.as_ref(), dl.v_scales.as_ref()) {
+            add(dv, sv, to_scale, of_scale);
         }
     }
-    Ok(())
+    ops_mem::copy_spans_async(&spans, stream)
 }
 
 /// Uploads only the SWA block-table rows `[lo, hi)` that changed ring (a row is

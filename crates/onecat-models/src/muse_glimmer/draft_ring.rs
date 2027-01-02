@@ -101,6 +101,7 @@ impl DraftTails {
         to_ring: bool,
         stream: OnecatStream,
     ) -> Result<()> {
+        let mut copies = Vec::with_capacity(self.k.len() * 8);
         for (ring, tail) in ring_k.iter().zip(&self.k).chain(ring_v.iter().zip(&self.v)) {
             for &(ring_blk, off, n) in runs {
                 if n == 0 {
@@ -125,16 +126,15 @@ impl DraftTails {
                     } else {
                         (tail, tail_off, ring, ring_off)
                     };
-                    ops_mem::memcpy_d2d_async(
+                    copies.push((
                         DeviceMutPtr::from_buf_offset(dst, dst_off),
                         DevicePtr::from_buf_offset(src, src_off),
                         len,
-                        stream,
-                    )?;
+                    ));
                 }
             }
         }
-        Ok(())
+        ops_mem::copy_spans_async(&copies, stream)
     }
 
     /// Pinned host bytes needed to serialize one drafter SWA tail snapshot (`tail_blocks` blocks

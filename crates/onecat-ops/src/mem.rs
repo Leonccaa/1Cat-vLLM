@@ -444,6 +444,30 @@ pub fn memcpy_d2d_async(
     Ok(())
 }
 
+/// Copies every span `(to, from, bytes)`, 160 in one launch, where [`memcpy_d2d_async`] takes a command
+/// for each. No span may be written by two, or read where another writes.
+pub fn copy_spans_async(
+    spans: &[(DeviceMutPtr, DevicePtr, usize)],
+    stream: OnecatStream,
+) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let dst: Vec<_> = spans.iter().map(|s| s.0.as_mut_ptr()).collect();
+    let src: Vec<_> = spans.iter().map(|s| s.1.as_ptr()).collect();
+    let bytes: Vec<_> = spans.iter().map(|s| s.2).collect();
+    check(unsafe {
+        ffi::onecat_copy_spans_async(
+            dst.as_ptr(),
+            src.as_ptr(),
+            bytes.as_ptr(),
+            spans.len() as i32,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn memcpy_h2d_slice_async<T: Copy>(
     dst: DeviceMutPtr,

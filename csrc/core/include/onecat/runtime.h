@@ -76,6 +76,13 @@ OnecatStatus onecat_memcpy_d2h_async(void* dst_host, const void* src_dev,
                                      size_t nbytes, OnecatStream stream);
 OnecatStatus onecat_memcpy_d2d_async(void* dst_dev, const void* src_dev,
                                      size_t nbytes, OnecatStream stream);
+// Copies nbytes[i] from src_dev[i] to dst_dev[i] for every i, 160 spans in one
+// launch where they are whole 16-byte words. No span may be written by two, or
+// read where another writes.
+OnecatStatus onecat_copy_spans_async(void* const* dst_dev,
+                                     const void* const* src_dev,
+                                     const size_t* nbytes, int32_t count,
+                                     OnecatStream stream);
 OnecatStatus onecat_memset_async(void* dst_dev, int32_t value, size_t nbytes,
                                  OnecatStream stream);
 

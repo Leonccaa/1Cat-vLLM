@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use onecat_ops::OnecatStream;
 
-use super::{SwaRingManager, copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
+use super::{SwaRingManager, copy_kv_runs_d2d, live_tail_block_range, ring_tail_runs};
 
 /// Ring runs `(ring_block, tail_offset, count)` of one window tail.
 pub(crate) type TailRuns = [(usize, usize, usize); 2];
@@ -116,16 +116,8 @@ impl SwaRingManager {
             );
             let dst_base = p_idx * self.tail_blocks;
             if let Some(ref prefix_arena) = self.prefix_arena {
-                for (ring_phys, snap_off, len) in runs {
-                    copy_kv_blocks_d2d(
-                        &self.arena,
-                        ring_phys,
-                        prefix_arena,
-                        dst_base + snap_off,
-                        len,
-                        stream,
-                    )?;
-                }
+                let runs = runs.map(|(ring, snap, n)| (ring, dst_base + snap, n));
+                copy_kv_runs_d2d(&self.arena, prefix_arena, runs, stream)?;
             }
             self.prefix_seq_len[p_idx].store(seq_len, Ordering::Relaxed);
             self.prefix_valid[p_idx].store(true, Ordering::Relaxed);

@@ -273,14 +273,16 @@ impl Ring {
             } else {
                 (live, saved)
             };
+            let mut spans = Vec::new();
             self.visit(s, |buf, off, n| {
-                mem::memcpy_d2d_async(
+                spans.push((
                     DeviceMutPtr::from_buf_offset(buf, off + dst * n),
                     DevicePtr::from_buf_offset(buf, off + src * n),
                     n,
-                    stream,
-                )
+                ));
+                Ok(())
             })?;
+            mem::copy_spans_async(&spans, stream)?;
         }
         Ok(())
     }

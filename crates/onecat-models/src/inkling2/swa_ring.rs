@@ -14,7 +14,7 @@ use onecat_plan::KvCodecKind;
 use crate::{MtpRoundInput, StepInput, blocks::PagedKvArena};
 
 pub(crate) use super::swa_ring_ops::{
-    copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs, upload_bt_rows,
+    copy_kv_runs_d2d, live_tail_block_range, ring_tail_runs, upload_bt_rows,
 };
 
 pub(crate) struct SwaRingManager {
@@ -636,16 +636,8 @@ impl SwaRingManager {
                 count,
             );
             if let Some(ref prefix_arena) = self.prefix_arena {
-                for (ring_phys, snap_off, len) in runs {
-                    copy_kv_blocks_d2d(
-                        &self.arena,
-                        ring_phys,
-                        prefix_arena,
-                        dst_base + snap_off,
-                        len,
-                        stream,
-                    )?;
-                }
+                let runs = runs.map(|(ring, snap, n)| (ring, dst_base + snap, n));
+                copy_kv_runs_d2d(&self.arena, prefix_arena, runs, stream)?;
             }
             if defer_dspark {
                 self.pending_dspark_prefix_saves
@@ -693,16 +685,8 @@ impl SwaRingManager {
                 start_blk,
                 count,
             );
-            for (ring_phys, snap_off, len) in runs {
-                copy_kv_blocks_d2d(
-                    dspark_src,
-                    ring_phys,
-                    dspark_prefix,
-                    dst_base + snap_off,
-                    len,
-                    stream,
-                )?;
-            }
+            let runs = runs.map(|(ring, snap, n)| (ring, dst_base + snap, n));
+            copy_kv_runs_d2d(dspark_src, dspark_prefix, runs, stream)?;
             self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -748,28 +732,12 @@ impl SwaRingManager {
                 count,
             );
             if let Some(ref prefix_arena) = self.prefix_arena {
-                for (ring_phys, snap_off, len) in runs {
-                    copy_kv_blocks_d2d(
-                        prefix_arena,
-                        src_base + snap_off,
-                        &self.arena,
-                        ring_phys,
-                        len,
-                        stream,
-                    )?;
-                }
+                let runs = runs.map(|(ring, snap, n)| (src_base + snap, ring, n));
+                copy_kv_runs_d2d(prefix_arena, &self.arena, runs, stream)?;
             }
             if let Some((dspark_prefix, dspark_dst)) = dspark_arenas {
-                for (ring_phys, snap_off, len) in runs {
-                    copy_kv_blocks_d2d(
-                        dspark_prefix,
-                        src_base + snap_off,
-                        dspark_dst,
-                        ring_phys,
-                        len,
-                        stream,
-                    )?;
-                }
+                let runs = runs.map(|(ring, snap, n)| (src_base + snap, ring, n));
+                copy_kv_runs_d2d(dspark_prefix, dspark_dst, runs, stream)?;
             }
         }
         Ok(())
