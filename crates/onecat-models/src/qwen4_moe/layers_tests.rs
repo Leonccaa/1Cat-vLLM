@@ -2,8 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for Qwen4-MoE TP4 SP-HC eligibility and layer tap helpers.
 
+use super::super::hc_exchange::{hc_exchange_rows, tp4_sp_hc_dims_eligible, tp4_sp_hc_min_rows};
 use super::super::shared::qwen4_allow_m8_decode_proj;
-use super::{tp4_sp_hc_dims_eligible, tp4_sp_hc_min_rows};
 
 #[test]
 fn tp4_sp_hc_min_rows_matches_minimum_across_all_ranks() {
@@ -29,7 +29,7 @@ fn tp4_sp_hc_min_rows_matches_minimum_across_all_ranks() {
 fn tp4_sp_hc_dims_unlocks_qwen4_mtp4_and_flash_next_48l() {
     let ok = |h: i32, lora: i32, mtp: bool, nt: i32, max_t: usize| {
         let hb = max_t * (h as usize) * 2;
-        tp4_sp_hc_dims_eligible(h, 4, lora, 4 * h, mtp, nt, max_t, (hb, 4 * hb, 4 * hb))
+        tp4_sp_hc_dims_eligible(h, 4, lora, 4 * h, mtp, nt, 32, max_t, (hb, 4 * hb, 4 * hb))
     };
     assert!(ok(2048, 256, true, 4096, 4096)); // Qwen4-35B MTP4
     assert!(ok(2560, 320, true, 4096, 4096)); // Flash-Next 48L MTP5
@@ -39,8 +39,29 @@ fn tp4_sp_hc_dims_unlocks_qwen4_mtp4_and_flash_next_48l() {
     assert!(!ok(2564, 320, false, 512, 4096)); // H % 8 != 0
     // Insufficient `d_hyper` rejects HC-MTP gather while non-MTP remains allowed.
     let small_h = (4096 * 2560 * 2, 1024 * 10240 * 2, 4096 * 10240 * 2);
-    let chk = |m: bool| tp4_sp_hc_dims_eligible(2560, 4, 320, 10240, m, 4096, 4096, small_h);
+    let chk = |m: bool| tp4_sp_hc_dims_eligible(2560, 4, 320, 10240, m, 4096, 32, 4096, small_h);
     assert!(!chk(true) && chk(false));
+}
+
+#[test]
+fn a_verify_pass_shares_out_fewer_rows_than_a_prompt_does() {
+    let ok = |nt: i32, min_rows: usize| {
+        let hb = 4096 * 2560 * 2;
+        let bytes = (hb, 4 * hb, 4 * hb);
+        tp4_sp_hc_dims_eligible(2560, 4, 320, 10240, false, nt, min_rows, 4096, bytes)
+    };
+    assert_eq!(hc_exchange_rows(2560), 17..=256);
+    assert_eq!(hc_exchange_rows(2048), 48..=256);
+    for nt in hc_exchange_rows(2560) {
+        assert!(ok(nt, 1), "{nt} rows");
+        assert_eq!(
+            ok(nt, 32),
+            tp4_sp_hc_min_rows(nt as usize) >= 32,
+            "{nt} rows"
+        );
+    }
+    // 5 rows: the last rank would have none.
+    assert!(ok(4, 1) && !ok(5, 1) && !ok(3, 1));
 }
 
 #[test]

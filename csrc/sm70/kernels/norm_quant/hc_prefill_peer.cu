@@ -12,6 +12,7 @@
 
 #include "comm/comm_internal.hpp"
 #include "hc_common.cuh"
+#include "hc_peer_common.cuh"
 #include "onecat/comm.h"
 
 #include <unistd.h>
@@ -24,54 +25,15 @@
 #include <mutex>
 #include <unordered_map>
 
-struct OnecatHcPeerPoolImpl {
-  int32_t device_id;
-  int32_t rank;
-  int32_t max_rows;
-  int32_t hidden_size;
-  int64_t bank_elems;
-  void* local_alloc;
-  uintptr_t rs_ptrs[4];
-  uintptr_t ag_ptrs[4];
-  uintptr_t rs_sync_ptrs[4];
-  uintptr_t ag_sync_ptrs[4];
-  uint32_t* rs_ep_ptr;
-  uint32_t* ag_ep_ptr;
-  uint64_t rs_epoch;
-  uint64_t ag_epoch;
-};
-
 namespace {
 
 using onecat::sm70::hc_detail::pack_f32x8_to_u4;
 using onecat::sm70::hc_detail::unpack_u4_to_f32x8;
 using onecat::sm70::hc_detail::warp_reduce_sum;
-
-struct HcPeerPtrs4 {
-  uintptr_t p0;
-  uintptr_t p1;
-  uintptr_t p2;
-  uintptr_t p3;
-};
-
-__device__ __forceinline__ uintptr_t hc_peer_sel(const HcPeerPtrs4& s,
-                                                 int idx) {
-  return (idx == 0) ? s.p0 : ((idx == 1) ? s.p1 : ((idx == 2) ? s.p2 : s.p3));
-}
-
-__device__ __forceinline__ void hc_p2p_st_u32(unsigned* addr, unsigned val) {
-  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(addr), "r"(val)
-               : "memory");
-}
-
-__device__ __forceinline__ unsigned hc_p2p_ld_u32(const unsigned* addr) {
-  unsigned v;
-  asm volatile("ld.volatile.global.u32 %0, [%1];"
-               : "=r"(v)
-               : "l"(addr)
-               : "memory");
-  return v;
-}
+using onecat::sm70::hc_p2p_ld_u32;
+using onecat::sm70::hc_p2p_st_u32;
+using onecat::sm70::hc_peer_sel;
+using onecat::sm70::HcPeerPtrs4;
 
 __device__ __forceinline__ uint4 hc_p2p_ld_cv_u4(const uint4* addr) {
   uint4 v;
@@ -1032,8 +994,11 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   const size_t total_bytes = 4u * bank_bytes + 256u;
 
   void* local_alloc = nullptr;
-  OnecatStatus local_status = ONECAT_OK;
-  if (dev_guard.err != cudaSuccess) {
+  int32_t my_sms = 0;
+  OnecatStatus local_status = onecat::detail::device_sm_count(my_dev, &my_sms);
+  if (local_status != ONECAT_OK) {
+    // Reported after the rendezvous.
+  } else if (dev_guard.err != cudaSuccess) {
     local_status = onecat::detail::check_cuda(dev_guard.err,
                                               "onecat_hc_prefill_peer_create");
   } else {
@@ -1062,13 +1027,15 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   const uintptr_t my_ag_sync = base_addr + 4u * bank_bytes + 64u;
   auto* rs_ep = reinterpret_cast<uint32_t*>(base_addr + 4u * bank_bytes + 128u);
   auto* ag_ep = reinterpret_cast<uint32_t*>(base_addr + 4u * bank_bytes + 132u);
+  auto* bar = reinterpret_cast<uint32_t*>(base_addr + 4u * bank_bytes + 136u);
 
   uint64_t send_meta[8] = {
       static_cast<uint64_t>(my_rs),
       static_cast<uint64_t>(my_ag),
       static_cast<uint64_t>(my_rs_sync),
       static_cast<uint64_t>(my_ag_sync),
-      static_cast<uint64_t>(my_dev),
+      static_cast<uint64_t>(static_cast<uint32_t>(my_dev)) |
+          static_cast<uint64_t>(my_sms) << 32,
       static_cast<uint64_t>(getpid()),
       static_cast<uint64_t>(padded_max_rows),
       static_cast<uint64_t>(hidden_size),
@@ -1096,7 +1063,7 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
       ok = false;
       break;
     }
-    const int peer_dev = static_cast<int>(recv_meta[p][4]);
+    const int peer_dev = static_cast<int>(recv_meta[p][4] & 0xffffffffu);
     if (p != my_rank) {
       if (peer_dev == my_dev) {
         ok = false;
@@ -1155,6 +1122,7 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       cudaFuncSetAttribute(hc_peer_up_all4_gate_mix_kernel<2560, 320, false>,
                            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      onecat::sm70::hc_peer_exchange_init();
       (void)cudaGetLastError();
       g_attr_mask |= dev_bit;
     }
@@ -1176,7 +1144,10 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   pool->hidden_size = hidden_size;
   pool->bank_elems = bank_elems;
   pool->local_alloc = local_alloc;
+  pool->least_sms = my_sms;
   for (int p = 0; p < 4; ++p) {
+    pool->least_sms = std::min(pool->least_sms,
+                               static_cast<int32_t>(recv_meta[p][4] >> 32));
     pool->rs_ptrs[p] = static_cast<uintptr_t>(recv_meta[p][0]);
     pool->ag_ptrs[p] = static_cast<uintptr_t>(recv_meta[p][1]);
     pool->rs_sync_ptrs[p] = static_cast<uintptr_t>(recv_meta[p][2]);
@@ -1184,6 +1155,7 @@ OnecatStatus onecat_hc_prefill_peer_create(OnecatSession sess, OnecatComm comm,
   }
   pool->rs_ep_ptr = rs_ep;
   pool->ag_ep_ptr = ag_ep;
+  pool->bar_ptr = bar;
   pool->rs_epoch = 0u;
   pool->ag_epoch = 0u;
 

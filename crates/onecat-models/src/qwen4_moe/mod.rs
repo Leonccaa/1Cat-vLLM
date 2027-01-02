@@ -19,6 +19,7 @@ mod dflash2_weights;
 mod embed;
 mod gdn;
 mod hc;
+mod hc_exchange;
 mod hicache;
 mod kv_budget;
 mod layers;

@@ -564,6 +564,36 @@ OnecatStatus onecat_hc_prefill_peer_up_mix_allgather(
     OnecatHcPeerPool pool, const OnecatHcPeerUpMixDesc* desc,
     void** out_ag_ptr, OnecatStream stream);
 
+/// One launch in place of onecat_hc_prefill_peer_reduce_combine_norm, the down
+/// projection with its activation and the pushing
+/// onecat_hc_prefill_peer_up_mix_allgather, for few rows: at most 64 a rank.
+/// Its 64 (H = 2048) or 80 (H = 2560) blocks have to run at the same time:
+/// ONECAT_ERR_UNSUPPORTED on a stream or a card with fewer SMs. With
+/// `valid_rows` 0 nothing is launched, the answer says whether it would be.
+typedef struct OnecatHcPeerExchangeDesc {
+  const void* partial;  // [valid_rows, H] to copy into the reduce-scatter slot;
+                        // null: the caller has written it there
+  void* x_hyper;        // this rank's rows [local_rows, 4 H], updated
+  void* inj_logits;     // this rank's rows [local_rows, 4], updated
+  const void* norm_w;
+  const void* w_down;   // [L, 4 H] FP16, L = H / 8
+  const void* w_up;     // [4 H, L] FP16
+  const void* w_inj;    // [4, 4 H] FP16
+  void* workspace;      // of hc_prefill_peer_exchange_workspace_bytes
+  size_t workspace_bytes;
+  int32_t valid_rows;
+  int32_t stride_rows;
+  int32_t local_rows;
+  float eps;
+  bool per_branch_weight;
+} OnecatHcPeerExchangeDesc;
+
+size_t onecat_hc_prefill_peer_exchange_workspace_bytes(int32_t hidden_size);
+
+OnecatStatus onecat_hc_prefill_peer_exchange(
+    OnecatHcPeerPool pool, const OnecatHcPeerExchangeDesc* desc,
+    void** out_ag_ptr, OnecatStream stream);
+
 /// Computes the elementwise arithmetic mean across `hc_count` hyper-connection
 /// streams: `out_fp16[t, c] = (1 / hc_count) * sum_{s=0..hc_count-1} hyper_in[t, s, c]`.
 OnecatStatus onecat_hc_stream_mean_fp16(const void* hyper_in, void* out_fp16,

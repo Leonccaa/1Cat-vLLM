@@ -2280,6 +2280,46 @@ impl Default for OnecatHcPeerUpMixDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatHcPeerExchangeDesc {
+    pub partial: *const c_void,
+    pub x_hyper: *mut c_void,
+    pub inj_logits: *mut c_void,
+    pub norm_w: *const c_void,
+    pub w_down: *const c_void,
+    pub w_up: *const c_void,
+    pub w_inj: *const c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub valid_rows: i32,
+    pub stride_rows: i32,
+    pub local_rows: i32,
+    pub eps: f32,
+    pub per_branch_weight: bool,
+}
+
+impl Default for OnecatHcPeerExchangeDesc {
+    fn default() -> Self {
+        Self {
+            partial: std::ptr::null(),
+            x_hyper: std::ptr::null_mut(),
+            inj_logits: std::ptr::null_mut(),
+            norm_w: std::ptr::null(),
+            w_down: std::ptr::null(),
+            w_up: std::ptr::null(),
+            w_inj: std::ptr::null(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            valid_rows: 0,
+            stride_rows: 0,
+            local_rows: 0,
+            eps: 0.0,
+            per_branch_weight: false,
+        }
+    }
+}
+
 // ============================================================================
 // ops_attention.h structs
 // ============================================================================
@@ -7947,6 +7987,13 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_hc_prefill_peer_up_mix_allgather(
         pool: OnecatHcPeerPool,
         desc: *const OnecatHcPeerUpMixDesc,
+        out_ag_ptr: *mut *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_prefill_peer_exchange_workspace_bytes(hidden_size: i32) -> usize;
+    pub fn onecat_hc_prefill_peer_exchange(
+        pool: OnecatHcPeerPool,
+        desc: *const OnecatHcPeerExchangeDesc,
         out_ag_ptr: *mut *mut c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;

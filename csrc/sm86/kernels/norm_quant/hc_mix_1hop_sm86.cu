@@ -1124,3 +1124,17 @@ extern "C" OnecatStatus onecat_hc_prefill_peer_up_mix_allgather(
   if (out_ag_ptr) *out_ag_ptr = nullptr;
   return ONECAT_ERR_UNSUPPORTED;
 }
+
+extern "C" size_t onecat_hc_prefill_peer_exchange_workspace_bytes(
+    int32_t hidden_size) {
+  (void)hidden_size;
+  return 0;
+}
+
+extern "C" OnecatStatus onecat_hc_prefill_peer_exchange(
+    OnecatHcPeerPool pool, const OnecatHcPeerExchangeDesc* desc,
+    void** out_ag_ptr, OnecatStream stream) {
+  (void)pool; (void)desc; (void)stream;
+  if (out_ag_ptr) *out_ag_ptr = nullptr;
+  return ONECAT_ERR_UNSUPPORTED;
+}

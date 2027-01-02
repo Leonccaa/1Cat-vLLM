@@ -29,6 +29,8 @@ pub(super) struct PostMlpHcState {
     pub(super) hc_norm_done: bool,
     pub(super) hc_inj_done: bool,
     pub(super) hc_mix_in_tap: Option<usize>,
+    /// The next block's input when an exchange has left it in the peer pool.
+    pub(super) hc_mix_in_bank: Option<DevicePtr>,
 }
 
 impl Qwen4ExecView<'_> {
@@ -588,6 +590,7 @@ impl Qwen4ExecView<'_> {
         next_tap_idx: Option<usize>,
         next_blk_dst: DeviceMutPtr,
         sp_hc_active: bool,
+        hc_exchange: bool,
         sp_hc_graph_safe: bool,
         sp_row_start: usize,
         sp_my_rows: i32,
@@ -663,6 +666,7 @@ impl Qwen4ExecView<'_> {
                     hc_norm_done: false,
                     hc_inj_done: false,
                     hc_mix_in_tap: next_tap_idx,
+                    hc_mix_in_bank: None,
                 });
             }
             if !sp_hc_active
@@ -695,6 +699,26 @@ impl Qwen4ExecView<'_> {
                     hc_norm_done: false,
                     hc_inj_done: false,
                     hc_mix_in_tap: None,
+                    hc_mix_in_bank: None,
+                });
+            }
+            if hc_exchange && let (Some(peer), Some(next)) = (hc_peer, next_after_mlp_hc) {
+                let next_in = self.hc_exchange(
+                    peer,
+                    (!wrote_rs_ipc).then_some(src_ptr),
+                    next,
+                    num_tokens,
+                    sp_row_start,
+                    sp_my_rows,
+                    sp_lt,
+                    stream,
+                )?;
+                return Ok(PostMlpHcState {
+                    hc_mix_done: true,
+                    hc_norm_done: false,
+                    hc_inj_done: false,
+                    hc_mix_in_tap: None,
+                    hc_mix_in_bank: Some(next_in),
                 });
             }
             let (nd, id) = if sp_hc_active {
@@ -724,6 +748,7 @@ impl Qwen4ExecView<'_> {
                 hc_norm_done: nd,
                 hc_inj_done: id,
                 hc_mix_in_tap: None,
+                hc_mix_in_bank: None,
             })
         } else {
             if out_in_moe_buf {
@@ -745,6 +770,7 @@ impl Qwen4ExecView<'_> {
                 hc_norm_done: false,
                 hc_inj_done: false,
                 hc_mix_in_tap: None,
+                hc_mix_in_bank: None,
             })
         }
     }

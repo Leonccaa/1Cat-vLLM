@@ -8,9 +8,9 @@ use std::ptr;
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatDampGateDesc, OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc,
-    OnecatHcPack1HopDesc, OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
-    OnecatMoeSigmoidTopkDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc,
-    OnecatStatus, OnecatStream, OnecatWideResDesc,
+    OnecatHcPack1HopDesc, OnecatHcPeerExchangeDesc, OnecatHcPeerPool, OnecatHcPeerReduceDesc,
+    OnecatHcPeerUpMixDesc, OnecatMoeSigmoidTopkDesc, OnecatNgramDilatedConvDesc,
+    OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream, OnecatWideResDesc,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -436,6 +436,29 @@ impl HcPeerPool {
         })?;
         Ok(DevicePtr::from_raw(ag_ptr))
     }
+
+    /// Whether [`Self::exchange`] can run on `stream`. The same on all ranks.
+    pub fn takes_exchange(&self, stream: OnecatStream) -> bool {
+        let ask = OnecatHcPeerExchangeDesc::default();
+        let mut none: *mut c_void = ptr::null_mut();
+        let st = unsafe { ffi::onecat_hc_prefill_peer_exchange(self.raw, &ask, &mut none, stream) };
+        st == OnecatStatus::ONECAT_OK
+    }
+
+    /// One launch in place of `reduce_combine_norm`, the down projection with its activation and
+    /// the pushing `up_mix_allgather`. Returns where all `valid_rows` rows of the next input are.
+    #[inline]
+    pub fn exchange(
+        &self,
+        desc: &OnecatHcPeerExchangeDesc,
+        stream: OnecatStream,
+    ) -> Result<DevicePtr> {
+        let mut ag_ptr: *mut c_void = ptr::null_mut();
+        check(unsafe {
+            ffi::onecat_hc_prefill_peer_exchange(self.raw, desc, &mut ag_ptr, stream)
+        })?;
+        Ok(DevicePtr::from_raw(ag_ptr))
+    }
 }
 
 impl Drop for HcPeerPool {
@@ -445,6 +468,12 @@ impl Drop for HcPeerPool {
             self.raw = ptr::null_mut();
         }
     }
+}
+
+/// Scratch bytes [`HcPeerPool::exchange`] needs; 0 for a width it does not take.
+#[inline]
+pub fn hc_peer_exchange_workspace_bytes(hidden_size: i32) -> usize {
+    unsafe { ffi::onecat_hc_prefill_peer_exchange_workspace_bytes(hidden_size) }
 }
 
 #[inline]
