@@ -410,6 +410,7 @@ impl fmt::Display for SM70ExecutionPlan {
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::resolve_on_volta;
     use onecat_ops::DeviceInfo;
     use serde_json::json;
 
@@ -515,7 +516,7 @@ mod tests {
             max_concurrency: 64,
             ..EngineConfig::default()
         };
-        let auto_plan = SM70ExecutionPlan::resolve(&base_cfg, &hw2, &model).unwrap();
+        let auto_plan = resolve_on_volta(&base_cfg, &hw2, &model).unwrap();
         assert_eq!(auto_plan.max_context, 32_768);
 
         // 2. Provably impossible 1M context rejected under strict_plan=true.
@@ -524,7 +525,7 @@ mod tests {
             strict_plan: true,
             ..base_cfg.clone()
         };
-        let err = SM70ExecutionPlan::resolve(&too_big_cfg, &hw2, &model)
+        let err = resolve_on_volta(&too_big_cfg, &hw2, &model)
             .unwrap_err()
             .to_string();
         assert!(err.contains("requested max_context=1048576"));
@@ -537,7 +538,7 @@ mod tests {
             strict_plan: false,
             ..too_big_cfg
         };
-        let mut relaxed = SM70ExecutionPlan::resolve(&no_strict_cfg, &hw2, &model).unwrap();
+        let mut relaxed = resolve_on_volta(&no_strict_cfg, &hw2, &model).unwrap();
         let cap = relaxed.vram.kv_capacity_tokens;
         assert!(cap < 1_048_576);
         relaxed
@@ -551,7 +552,7 @@ mod tests {
             strict_plan: true,
             ..base_cfg.clone()
         };
-        let mut boundary_plan = SM70ExecutionPlan::resolve(&boundary_cfg, &hw2, &model).unwrap();
+        let mut boundary_plan = resolve_on_volta(&boundary_cfg, &hw2, &model).unwrap();
         assert_eq!(boundary_plan.max_context, cap);
         // Pre-load estimate is never a guarantee: fewer post-load blocks still fail reconcile.
         assert!(
@@ -565,7 +566,7 @@ mod tests {
             strict_plan: true,
             ..base_cfg
         };
-        assert!(SM70ExecutionPlan::resolve(&over_by_one_cfg, &hw2, &model).is_err());
+        assert!(resolve_on_volta(&over_by_one_cfg, &hw2, &model).is_err());
     }
 
     #[test]
@@ -578,7 +579,7 @@ mod tests {
             max_concurrency: 64,
             ..EngineConfig::default()
         };
-        let plan = SM70ExecutionPlan::resolve(&base_cfg, &hw4, &model).unwrap();
+        let plan = resolve_on_volta(&base_cfg, &hw4, &model).unwrap();
         let bounds = plan
             .vram
             .context_capacity_bounds(&base_cfg, &model, plan.dcp_size);
@@ -598,7 +599,7 @@ mod tests {
             strict_plan: true,
             ..base_cfg.clone()
         };
-        assert!(SM70ExecutionPlan::resolve(&mid_cfg, &hw4, &model).is_ok());
+        assert!(resolve_on_volta(&mid_cfg, &hw4, &model).is_ok());
 
         // Above physical ceiling (impossible even at zero weights) -> rejected under strict.
         let impossible_cfg = EngineConfig {
@@ -606,12 +607,12 @@ mod tests {
             strict_plan: true,
             ..base_cfg
         };
-        assert!(SM70ExecutionPlan::resolve(&impossible_cfg, &hw4, &model).is_err());
+        assert!(resolve_on_volta(&impossible_cfg, &hw4, &model).is_err());
         let impossible_relaxed = EngineConfig {
             strict_plan: false,
             ..impossible_cfg
         };
-        assert!(SM70ExecutionPlan::resolve(&impossible_relaxed, &hw4, &model).is_ok());
+        assert!(resolve_on_volta(&impossible_relaxed, &hw4, &model).is_ok());
     }
 
     #[test]
@@ -641,13 +642,13 @@ mod tests {
             strict_plan: true,
             ..EngineConfig::default()
         };
-        let plan = SM70ExecutionPlan::resolve(&cfg_1m, &hw4, &model).unwrap();
+        let plan = resolve_on_volta(&cfg_1m, &hw4, &model).unwrap();
         assert_eq!(plan.max_context, 1_048_576);
 
         let cfg_impossible = EngineConfig {
             max_context: 100_000_000,
             ..cfg_1m
         };
-        assert!(SM70ExecutionPlan::resolve(&cfg_impossible, &hw4, &model).is_err());
+        assert!(resolve_on_volta(&cfg_impossible, &hw4, &model).is_err());
     }
 }

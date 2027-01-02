@@ -5,6 +5,7 @@
 pub mod compiled;
 pub mod ffi;
 pub(crate) mod loader;
+pub use loader::{library_for_capability, select_backend_card};
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};

@@ -165,6 +165,23 @@ onecat doctor
 
 网关支持 OpenAI Chat Completions、Responses 和 Anthropic Messages。三种协议均可增量流式返回工具参数。Claude Code、Cursor 和 Open WebUI 可通过网关接入。OpenAI 兼容地址为 `http://127.0.0.1:18000/v1`，监控端点为 `/metrics`。另支持 MCP 和动态 LoRA。
 
+### SM75 源码构建
+
+v2.1.0 的安装包和标签不包含 Turing 后端。Turing 显卡（例如 Quadro RTX 8000）请从 `main` 分支构建 `lib1cat_sm75.so`：
+
+```bash
+git clone https://github.com/1CatAI/1CatRT.git
+cd 1CatRT
+cmake -S csrc/sm75 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sm75 --target 1cat_sm75 -j 8
+
+export ONECAT_SM75_LIB_DIR="$PWD/build/sm75"
+cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
+./crates/target/release/onecat doctor
+```
+
+同一个 `onecat` 二进制同时支持两种架构。每个进程加载其所属流水线阶段第一块卡（`--devices`、`--pp-stage`）对应的库；未指定 `--devices` 时取第一块可见 GPU。同一阶段内的卡必须属于同一架构。
+
 ### SM86 源码构建
 
 v2.1.0 的预编译包只含 SM70 后端。RTX 3090 用户请在 Linux x86_64 上准备 CUDA Toolkit 12.8、CMake 3.20+、Ninja、支持 C++20 的 GCC 和 Rust 1.95.0。

@@ -33,7 +33,46 @@ unsafe impl Sync for BackendHandle {}
 
 static BACKEND: OnceLock<std::result::Result<BackendHandle, String>> = OnceLock::new();
 
-fn detect_cuda_sm_lib() -> Option<&'static str> {
+/// CUDA ordinal of the card whose compute capability selects the backend library. Fixed by the
+/// first of `select_backend_card` and the load itself (which takes the first visible card).
+static BACKEND_CARD: OnceLock<c_int> = OnceLock::new();
+
+/// Fixes `slot` to `ordinal`. A slot that already holds another card is an error: the library
+/// is chosen once per process.
+fn fix_backend_card(slot: &OnceLock<c_int>, ordinal: c_int) -> crate::Result<()> {
+    let fixed = *slot.get_or_init(|| ordinal);
+    if fixed == ordinal {
+        Ok(())
+    } else {
+        Err(crate::OnecatError::InvalidArg(format!(
+            "the backend library of this process is chosen by card {fixed} (named earlier, or the first visible card of a library already loaded); card {ordinal} cannot choose it any more"
+        )))
+    }
+}
+
+/// Names the card whose compute capability selects the backend library: the first card of the
+/// process's own pipeline stage. A host with cards of several architectures runs every stage as
+/// its own process, each with the library of its own cards. Call it before the first backend
+/// call; without it the first visible card selects the library.
+pub fn select_backend_card(ordinal: i32) -> crate::Result<()> {
+    fix_backend_card(&BACKEND_CARD, ordinal)
+}
+
+/// The backend library that serves a card of compute capability `major.minor`, or `None` when no
+/// library exists for it. The single table of the loader.
+pub fn library_for_capability(major: c_int, minor: c_int) -> Option<&'static str> {
+    match (major, minor) {
+        (7, 0) => Some("lib1cat_sm70.so"),
+        (7, 5) => Some("lib1cat_sm75.so"),
+        (8, 0) => Some("lib1cat_sm80.so"),
+        (8, 6) => Some("lib1cat_sm86.so"),
+        (8, 9) => Some("lib1cat_sm89.so"),
+        (9, 0) => Some("lib1cat_sm90.so"),
+        _ => None,
+    }
+}
+
+fn detect_cuda_sm_lib(ordinal: c_int) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     unsafe {
         type CuInitFn = unsafe extern "C" fn(u32) -> c_int;
@@ -76,19 +115,11 @@ fn detect_cuda_sm_lib() -> Option<&'static str> {
                 let mut minor: c_int = 0;
                 // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
                 if init(0) == 0
-                    && dev_get(&mut dev, 0) == 0
+                    && dev_get(&mut dev, ordinal) == 0
                     && get_attr(&mut major, 75, dev) == 0
                     && get_attr(&mut minor, 76, dev) == 0
                 {
-                    match (major, minor) {
-                        (7, 0) => Some("lib1cat_sm70.so"),
-                        (7, 5) => Some("lib1cat_sm75.so"),
-                        (8, 6) => Some("lib1cat_sm86.so"),
-                        (8, 0) => Some("lib1cat_sm80.so"),
-                        (8, 9) => Some("lib1cat_sm89.so"),
-                        (9, 0) => Some("lib1cat_sm90.so"),
-                        _ => None,
-                    }
+                    library_for_capability(major, minor)
                 } else {
                     None
                 }
@@ -120,6 +151,40 @@ fn detect_accel_lib() -> Option<&'static str> {
     None
 }
 
+/// The library names to try, first one first. A detected device decides alone. Without one, a set
+/// `ONECAT_SM75_LIB_DIR`, `ONECAT_SM80_LIB_DIR` or `ONECAT_SM86_LIB_DIR` puts its library first (in
+/// this order when several are set) and the other CUDA libraries follow; a set
+/// `ONECAT_GAUDI2_LIB_DIR` puts the Gaudi 2 library before all of them.
+fn library_names(
+    detected: Option<&'static str>,
+    sm75_dir_set: bool,
+    sm80_dir_set: bool,
+    sm86_dir_set: bool,
+    gaudi2_dir_set: bool,
+) -> Vec<&'static str> {
+    if let Some(lib) = detected {
+        return vec![lib];
+    }
+    const SM70: &str = "lib1cat_sm70.so";
+    const SM75: &str = "lib1cat_sm75.so";
+    const SM80: &str = "lib1cat_sm80.so";
+    const SM86: &str = "lib1cat_sm86.so";
+    let cuda = if sm75_dir_set {
+        [SM75, SM80, SM86, SM70]
+    } else if sm80_dir_set {
+        [SM80, SM75, SM86, SM70]
+    } else if sm86_dir_set {
+        [SM86, SM80, SM75, SM70]
+    } else {
+        [SM70, SM75, SM80, SM86]
+    };
+    gaudi2_dir_set
+        .then_some("lib1cat_gaudi2.so")
+        .into_iter()
+        .chain(cuda)
+        .collect()
+}
+
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 
@@ -127,36 +192,14 @@ fn candidate_library_paths() -> Vec<PathBuf> {
         push_unique(&mut out, PathBuf::from(explicit));
     }
 
-    let detected = detect_cuda_sm_lib().or_else(detect_accel_lib);
-    let mut lib_names: Vec<&'static str> = Vec::new();
-    if let Some(lib) = detected {
-        lib_names.push(lib);
-    } else {
-        if std::env::var_os("ONECAT_GAUDI2_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_gaudi2.so");
-        }
-        if std::env::var_os("ONECAT_SM75_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_sm75.so");
-            lib_names.push("lib1cat_sm80.so");
-            lib_names.push("lib1cat_sm86.so");
-            lib_names.push("lib1cat_sm70.so");
-        } else if std::env::var_os("ONECAT_SM80_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_sm80.so");
-            lib_names.push("lib1cat_sm75.so");
-            lib_names.push("lib1cat_sm86.so");
-            lib_names.push("lib1cat_sm70.so");
-        } else if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_sm86.so");
-            lib_names.push("lib1cat_sm80.so");
-            lib_names.push("lib1cat_sm75.so");
-            lib_names.push("lib1cat_sm70.so");
-        } else {
-            lib_names.push("lib1cat_sm70.so");
-            lib_names.push("lib1cat_sm75.so");
-            lib_names.push("lib1cat_sm80.so");
-            lib_names.push("lib1cat_sm86.so");
-        }
-    }
+    let detected = detect_cuda_sm_lib(*BACKEND_CARD.get_or_init(|| 0)).or_else(detect_accel_lib);
+    let lib_names = library_names(
+        detected,
+        std::env::var_os("ONECAT_SM75_LIB_DIR").is_some(),
+        std::env::var_os("ONECAT_SM80_LIB_DIR").is_some(),
+        std::env::var_os("ONECAT_SM86_LIB_DIR").is_some(),
+        std::env::var_os("ONECAT_GAUDI2_LIB_DIR").is_some(),
+    );
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("ONECAT_BACKEND_LIB_DIR").filter(|v| !v.is_empty()) {
@@ -439,4 +482,91 @@ macro_rules! onecat_ffi_dispatch_item {
     (pub fn $name:ident ( $( $arg:ident : $ty:ty ),* )) => {
         $crate::onecat_ffi_dispatch_item!(pub fn $name ( $( $arg : $ty ),* ) -> ());
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_card_the_named_directory_chooses_the_library() {
+        assert_eq!(
+            library_names(None, true, false, false, false)[0],
+            "lib1cat_sm75.so"
+        );
+        assert_eq!(
+            library_names(None, false, false, true, false)[0],
+            "lib1cat_sm86.so"
+        );
+        assert_eq!(
+            library_names(None, false, false, false, false)[0],
+            "lib1cat_sm70.so"
+        );
+        for (sm75, sm80, sm86) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let names = library_names(None, sm75, sm80, sm86, false);
+            assert!(names.contains(&"lib1cat_sm75.so"), "{names:?}");
+            assert!(!names.contains(&"lib1cat_gaudi2.so"), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn of_several_named_directories_sm75_leads_then_sm80_then_sm86() {
+        for (sm75, sm80, sm86, first) in [
+            (false, true, false, "lib1cat_sm80.so"),
+            (false, true, true, "lib1cat_sm80.so"),
+            (true, true, true, "lib1cat_sm75.so"),
+            (true, false, true, "lib1cat_sm75.so"),
+        ] {
+            assert_eq!(library_names(None, sm75, sm80, sm86, false)[0], first);
+        }
+    }
+
+    #[test]
+    fn the_gaudi2_directory_puts_its_library_before_the_cuda_ones() {
+        for (sm75, sm80, sm86) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let names = library_names(None, sm75, sm80, sm86, true);
+            assert_eq!(names[0], "lib1cat_gaudi2.so");
+            assert_eq!(names[1..], library_names(None, sm75, sm80, sm86, false));
+        }
+    }
+
+    #[test]
+    fn a_visible_card_alone_chooses_the_library() {
+        assert_eq!(
+            library_names(Some("lib1cat_sm70.so"), true, true, true, true),
+            ["lib1cat_sm70.so"]
+        );
+    }
+
+    /// A stage process names its own first card before the library is loaded; naming the same
+    /// card again is fine, another card is refused.
+    #[test]
+    fn the_card_that_selects_the_library_is_fixed_once() {
+        let slot = OnceLock::new();
+        assert!(fix_backend_card(&slot, 3).is_ok());
+        assert!(fix_backend_card(&slot, 3).is_ok());
+        let err = fix_backend_card(&slot, 0).unwrap_err().to_string();
+        assert!(err.contains("card 3") && err.contains("card 0"), "{err}");
+        assert_eq!(slot.get(), Some(&3));
+    }
+
+    /// A library loaded before any card was named took the first visible card; a later request
+    /// for another card must not pass silently with the wrong library.
+    #[test]
+    fn a_load_without_a_named_card_fixes_the_first_visible_card() {
+        let slot = OnceLock::new();
+        assert_eq!(*slot.get_or_init(|| 0), 0);
+        assert!(fix_backend_card(&slot, 0).is_ok());
+        assert!(fix_backend_card(&slot, 2).is_err());
+    }
 }

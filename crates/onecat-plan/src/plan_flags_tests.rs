@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Planner tests for `--kv-codec` / `--hicache-gb` on a fixed-layout family.
 
+use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
@@ -78,7 +79,7 @@ fn qwen25_fp16_cfg() -> ModelConfig {
 }
 
 fn dsv41_plan(cfg: &EngineConfig) -> anyhow::Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve(cfg, &full_mesh_v100s(4), &deepseek_v41_cfg())
+    resolve_on_volta(cfg, &full_mesh_v100s(4), &deepseek_v41_cfg())
 }
 
 fn dsv41_pp4_tp4_cfg() -> EngineConfig {
@@ -139,7 +140,7 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
     }
 
     // A family with a selectable codec keeps echoing the request.
-    let q4_int8 = SM70ExecutionPlan::resolve(
+    let q4_int8 = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             kv_codec: KvCodecKind::Int8PerTokenHead,
@@ -180,7 +181,7 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     );
 
     // A family with a host offload path keeps the requested budget untouched.
-    let q4_hicache = SM70ExecutionPlan::resolve(
+    let q4_hicache = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             hicache_cpu_gb: 64.0,
@@ -217,7 +218,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         strict_plan: true,
         ..EngineConfig::default()
     };
-    let fp16_err = SM70ExecutionPlan::resolve(&million, &hw2, &qwen25_fp16_cfg())
+    let fp16_err = resolve_on_volta(&million, &hw2, &qwen25_fp16_cfg())
         .expect_err("a 1M FP16 context must exceed the hard ceiling")
         .to_string();
     assert!(
@@ -229,7 +230,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {fp16_err}"
     );
     assert!(
-        SM70ExecutionPlan::resolve(
+        resolve_on_volta(
             &EngineConfig {
                 kv_codec: KvCodecKind::Int8PerTokenHead,
                 ..million
@@ -247,7 +248,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         strict_plan: true,
         ..EngineConfig::default()
     };
-    let int8_err = SM70ExecutionPlan::resolve(
+    let int8_err = resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..impossible
@@ -353,7 +354,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &nvfp4).unwrap();
+    let plan = resolve_on_volta(&cfg, &hw4, &nvfp4).unwrap();
     assert_eq!(plan.dcp_size, 1);
     assert_eq!(plan.accel.comm.policy, CommAccelPolicy::DirectPushArRmsNorm);
     assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
@@ -363,7 +364,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
         kv_codec: KvCodecKind::Tq4Nc,
         ..cfg.clone()
     };
-    assert!(SM70ExecutionPlan::resolve(&bad_kv, &hw4, &nvfp4).is_err());
+    assert!(resolve_on_volta(&bad_kv, &hw4, &nvfp4).is_err());
 
     let bf16 = ModelConfig::from_json_value(&json!({
         "architectures": ["MuseGlimmerForCausalLM"],
@@ -378,7 +379,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
     }))
     .unwrap();
     assert_eq!(bf16.quant_scheme, QuantScheme::Fp16);
-    let plan_bf16 = SM70ExecutionPlan::resolve(&cfg, &hw4, &bf16).unwrap();
+    let plan_bf16 = resolve_on_volta(&cfg, &hw4, &bf16).unwrap();
     assert_eq!(
         plan_bf16.accel.comm.policy,
         CommAccelPolicy::DirectPushArRmsNorm
@@ -386,171 +387,6 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
     assert_eq!(plan_bf16.accel.spec.policy, SpecAccelPolicy::None);
     assert_eq!(plan_bf16.dcp_size, 1);
 }
-#[test]
-fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
-    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
-
-    let hw2: Vec<DeviceInfo> = (0..2)
-        .map(|id| DeviceInfo {
-            device_id: id,
-            sm_major: 8,
-            sm_minor: 6,
-            sm_count: 82,
-            sm_clock_mhz: 1695,
-            mem_clock_mhz: 9751,
-            total_vram_bytes: 48 * GIB,
-            free_vram_bytes: Some(47 * GIB),
-            nvlink_peers_mask: 0b11 & !(1u32 << id),
-            ecc_uncorrected: 0,
-            name: "NVIDIA GeForce RTX 3090".to_string(),
-        })
-        .collect();
-
-    let model = ModelConfig::from_json_value(&json!({
-        "architectures": ["Qwen3_5ForCausalLM"],
-        "model_type": "qwen3_5_text",
-        "vocab_size": 248320,
-        "hidden_size": 5120,
-        "intermediate_size": 17408,
-        "num_hidden_layers": 64,
-        "num_attention_heads": 24,
-        "num_key_value_heads": 4,
-        "head_dim": 256,
-        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    }))
-    .unwrap();
-    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
-
-    let cfg = EngineConfig {
-        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
-        strict_plan: true,
-        ..EngineConfig::default()
-    };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
-    assert_eq!(plan.sm_version, "SM86");
-    assert!(plan.kernels.gemm.contains("sm86"));
-    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
-    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
-
-    // Mixed SM70 + SM86 device group must fail strictly.
-    let mut mixed = hw2;
-    mixed[1].sm_major = 7;
-    mixed[1].sm_minor = 0;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
-}
-
-#[test]
-fn sm80_a100_plan_and_mixed_sm_rejection() {
-    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
-
-    let hw1 = vec![DeviceInfo {
-        device_id: 0,
-        sm_major: 8,
-        sm_minor: 0,
-        sm_count: 108,
-        sm_clock_mhz: 1410,
-        mem_clock_mhz: 1593,
-        total_vram_bytes: 80 * GIB,
-        free_vram_bytes: Some(79 * GIB),
-        nvlink_peers_mask: 0,
-        ecc_uncorrected: 0,
-        name: "NVIDIA A100-SXM4-80GB".to_string(),
-    }];
-
-    let model = ModelConfig::from_json_value(&json!({
-        "architectures": ["Qwen3_5ForCausalLM"],
-        "model_type": "qwen3_5_text",
-        "vocab_size": 248320,
-        "hidden_size": 5120,
-        "intermediate_size": 17408,
-        "num_hidden_layers": 64,
-        "num_attention_heads": 24,
-        "num_key_value_heads": 4,
-        "head_dim": 256,
-        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    }))
-    .unwrap();
-    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
-
-    let cfg = EngineConfig {
-        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
-        strict_plan: true,
-        ..EngineConfig::default()
-    };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw1, &model).unwrap();
-    assert_eq!(plan.sm_version, "SM80");
-    assert!(plan.kernels.gemm.contains("sm80"));
-    assert!(plan.kernels.attention.contains("sm80"));
-    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
-    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::SingleGpu);
-
-    // Mixed SM80 + SM86 device group must fail strictly.
-    let mut hw2 = vec![hw1[0].clone(), hw1[0].clone()];
-    hw2[1].device_id = 1;
-    hw2[1].sm_minor = 6;
-    let cfg_tp2 = EngineConfig {
-        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
-        strict_plan: true,
-        ..EngineConfig::default()
-    };
-    assert!(SM70ExecutionPlan::resolve(&cfg_tp2, &hw2, &model).is_err());
-}
-
-#[test]
-fn sm75_tp2_nvlink_plan_and_mixed_sm_rejection() {
-    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
-
-    let hw2: Vec<DeviceInfo> = (0..2)
-        .map(|id| DeviceInfo {
-            device_id: id,
-            sm_major: 7,
-            sm_minor: 5,
-            sm_count: 68,
-            sm_clock_mhz: 1545,
-            mem_clock_mhz: 7000,
-            total_vram_bytes: 22 * GIB,
-            free_vram_bytes: Some(21 * GIB),
-            nvlink_peers_mask: 0b11 & !(1u32 << id),
-            ecc_uncorrected: 0,
-            name: "NVIDIA GeForce RTX 2080 Ti".to_string(),
-        })
-        .collect();
-
-    let model = ModelConfig::from_json_value(&json!({
-        "architectures": ["Qwen3_5ForCausalLM"],
-        "model_type": "qwen3_5_text",
-        "vocab_size": 248320,
-        "hidden_size": 5120,
-        "intermediate_size": 17408,
-        "num_hidden_layers": 64,
-        "num_attention_heads": 24,
-        "num_key_value_heads": 4,
-        "head_dim": 256,
-        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    }))
-    .unwrap();
-    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
-
-    let cfg = EngineConfig {
-        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
-        max_concurrency: 8,
-        strict_plan: true,
-        ..EngineConfig::default()
-    };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
-    assert_eq!(plan.sm_version, "SM75");
-    assert!(plan.kernels.gemm.contains("sm75"));
-    assert!(plan.kernels.attention.contains("sm75"));
-    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
-    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
-
-    // Mixed SM75 + SM70 device group must fail strictly.
-    let mut mixed = hw2;
-    mixed[1].sm_major = 7;
-    mixed[1].sm_minor = 0;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
-}
-
 #[test]
 fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
     let mut hw = full_mesh_v100s(2);
@@ -570,7 +406,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
             qsa_index,
             ..Default::default()
         };
-        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, devices, &model, true, policy)
+        resolve_on_volta_with(&cfg, devices, &model, true, policy)
     };
     use crate::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
     plan(&hw, ShardedFp16).unwrap();
@@ -589,7 +425,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
 #[test]
 fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     let q4 = |hicache_cpu_gb: f32| {
-        SM70ExecutionPlan::resolve(
+        resolve_on_volta(
             &EngineConfig {
                 stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
                 hicache_cpu_gb,
@@ -684,9 +520,9 @@ fn rejects_duplicate_devices_within_a_tp_group() {
         devices: vec![1, 0],
         ..EngineConfig::default()
     };
-    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    resolve_on_volta(&cfg, &hw, &model).unwrap();
     cfg.devices = vec![0, 0];
-    let err = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap_err();
+    let err = resolve_on_volta(&cfg, &hw, &model).unwrap_err();
     assert!(err.to_string().contains("duplicate GPU device 0"));
 }
 
@@ -709,7 +545,7 @@ fn a_card_whose_free_vram_was_not_measured_is_refused() {
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
-    let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
+    let err = resolve_on_volta(&config, &cards, &deepseek_v41_cfg())
         .unwrap_err()
         .to_string();
     assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");

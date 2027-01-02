@@ -38,7 +38,7 @@ use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
-    SchedulerPolicyConfig, SpecAccelPolicy,
+    SchedulerPolicyConfig, SpecAccelPolicy, ensure_backend_serves_stage,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -144,7 +144,7 @@ impl OnecatEngine {
         plan.print_manifest();
         let backend_info = query_backend_info()?;
         let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
-        compiled_loop::validate_backend_sm_range(&backend_info, &plan.devices, &hw_infos)?;
+        ensure_backend_serves_stage(&backend_info, &config, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,

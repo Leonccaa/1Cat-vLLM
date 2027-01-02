@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Comprehensive unit tests for `ModelConfig` parsing across all 5 model families
 // and deterministic `SM70ExecutionPlan::resolve` (TP1/TP2/TP4/PP4, KV codecs, VRAM, strict guardrails).
 
+use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,7 +31,7 @@ fn make_v100(id: i32, nvlink_mask: u32, sm_clock_mhz: i32, ecc: u64) -> DeviceIn
     }
 }
 
-fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
+pub(super) fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
     let all_bits = (1u32 << n) - 1;
     (0..n as i32)
         .map(|id| make_v100(id, all_bits & !(1u32 << id), 1530, 0))
@@ -96,7 +97,7 @@ fn deepseek_v41_cfg() -> ModelConfig {
     crate::fixtures::deepseek_config().unwrap()
 }
 
-fn inkling2_cfg() -> ModelConfig {
+pub(super) fn inkling2_cfg() -> ModelConfig {
     ModelConfig::from_json_value(&json!({
         "architectures": ["Inkling2ForCausalLM"],
         "model_type": "inkling2",
@@ -308,14 +309,14 @@ fn packed_dflash_preserves_verify_acceleration_and_reports_the_selected_drafter(
         ..Default::default()
     };
     let hw = full_mesh_v100s(4);
-    let native = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    let native = resolve_on_volta(&cfg, &hw, &model).unwrap();
     model.has_dflash2 = true;
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    let plan = resolve_on_volta(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.accel.spec.policy.method(), Some("dflash2"));
     assert_eq!(plan.accel.spec_draft_steps, 4);
     assert_eq!(plan.accel.lm_head.policy, native.accel.lm_head.policy);
     assert!(plan.spec_dynamic);
-    let q4 = SM70ExecutionPlan::resolve(&cfg, &hw, &qwen4_moe_cfg()).unwrap();
+    let q4 = resolve_on_volta(&cfg, &hw, &qwen4_moe_cfg()).unwrap();
     assert!(q4.spec_dynamic);
 }
 
@@ -329,7 +330,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
         max_concurrency: 16,
         ..EngineConfig::default()
     };
-    let p_tp1 = SM70ExecutionPlan::resolve(&cfg1, &hw4, &inkling2_cfg()).unwrap();
+    let p_tp1 = resolve_on_volta(&cfg1, &hw4, &inkling2_cfg()).unwrap();
     assert_eq!(p_tp1.kernels.comm, "single_gpu_noop");
     assert_eq!(p_tp1.kernels.gemm, "cublas_fp16_fp32acc");
     assert_eq!(p_tp1.mtp_steps, 0);
@@ -342,11 +343,11 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
         kv_codec: KvCodecKind::Fp16,
         ..EngineConfig::default()
     };
-    let p_fp16 = SM70ExecutionPlan::resolve(&cfg2, &hw4, &q35).unwrap();
+    let p_fp16 = resolve_on_volta(&cfg2, &hw4, &q35).unwrap();
     cfg2.kv_codec = KvCodecKind::Int8PerTokenHead;
-    let p_int8 = SM70ExecutionPlan::resolve(&cfg2, &hw4, &q35).unwrap();
+    let p_int8 = resolve_on_volta(&cfg2, &hw4, &q35).unwrap();
     cfg2.kv_codec = KvCodecKind::Nvfp4Planar;
-    let p_fp4 = SM70ExecutionPlan::resolve(&cfg2, &hw4, &q35).unwrap();
+    let p_fp4 = resolve_on_volta(&cfg2, &hw4, &q35).unwrap();
     assert_eq!(p_fp16.kernels.comm, "nvlink_p2p_fused_ar_rmsnorm");
     assert_eq!(
         p_fp16.kernels.gemm,
@@ -362,7 +363,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
-    let p_q4 = SM70ExecutionPlan::resolve(&cfg4, &hw4, &qwen4_moe_cfg()).unwrap();
+    let p_q4 = resolve_on_volta(&cfg4, &hw4, &qwen4_moe_cfg()).unwrap();
     assert_eq!(
         p_q4.kernels.attention,
         "flash_v100_paged_sm70 + qsa_4warp_zerospill"
@@ -376,7 +377,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
         mtp_steps: 5,
         ..EngineConfig::default()
     };
-    let p_v41 = SM70ExecutionPlan::resolve(&cfg_pp4, &hw4, &deepseek_v41_cfg()).unwrap();
+    let p_v41 = resolve_on_volta(&cfg_pp4, &hw4, &deepseek_v41_cfg()).unwrap();
     assert_eq!(p_v41.tp_size(), 4);
     assert_eq!(p_v41.pp_size(), 4);
     assert_eq!(p_v41.dcp_size, 4);
@@ -400,24 +401,24 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     let mut non_sm70 = full_mesh_v100s(2);
     non_sm70[1].sm_major = 8;
     non_sm70[1].sm_minor = 0;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &non_sm70, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &non_sm70, &model).is_err());
     cfg.strict_plan = false;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &non_sm70, &model).is_ok());
+    assert!(resolve_on_volta(&cfg, &non_sm70, &model).is_ok());
 
     // 2. Low SM clock rejected under strict_plan=true.
     cfg.strict_plan = true;
     let mut slow_clk = full_mesh_v100s(2);
     slow_clk[0].sm_clock_mhz = 1100;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &slow_clk, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &slow_clk, &model).is_err());
 
     // 3. Uncorrected ECC error rejected under strict_plan=true.
     let mut bad_ecc = full_mesh_v100s(2);
     bad_ecc[1].ecc_uncorrected = 1;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &bad_ecc, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &bad_ecc, &model).is_err());
 
     // 4. Missing NVLink mesh on SM70 succeeds under strict_plan=true via PCIe LL comm.
     let no_nvl = vec![make_v100(0, 0, 1530, 0), make_v100(1, 0, 1530, 0)];
-    let p_pcie = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
+    let p_pcie = resolve_on_volta(&cfg, &no_nvl, &model).unwrap();
     assert!(!p_pcie.nvlink_full_mesh);
     assert_eq!(p_pcie.kernels.comm, "pcie_ll_sm70");
 
@@ -427,14 +428,14 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     // A width without an all-reduce kernel cannot even be put into a config.
     assert!(crate::StageLayout::uniform(3, 1).is_err());
     cfg.block_size = 12;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &hw4, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &hw4, &model).is_err());
     cfg.block_size = 16;
     cfg.mtp_steps = 8;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &hw4, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &hw4, &model).is_err());
     cfg.mtp_steps = 0;
     let mut tiny_vram = full_mesh_v100s(2);
     tiny_vram[0].total_vram_bytes = 512 * 1024 * 1024;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &tiny_vram, &model).is_err());
+    assert!(resolve_on_volta(&cfg, &tiny_vram, &model).is_err());
 }
 
 #[test]
@@ -493,10 +494,10 @@ fn detects_wna16_and_gguf_quant_schemes_and_scales_vram_budgets() {
         stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
-    let p_fp16 = SM70ExecutionPlan::resolve(&cfg, &hw, &fp16).unwrap();
-    let p_w8 = SM70ExecutionPlan::resolve(&cfg, &hw, &gptq8).unwrap();
-    let p_awq = SM70ExecutionPlan::resolve(&cfg, &hw, &awq).unwrap();
-    let p_iq3s = SM70ExecutionPlan::resolve(&cfg, &hw, &gguf_iq3s).unwrap();
+    let p_fp16 = resolve_on_volta(&cfg, &hw, &fp16).unwrap();
+    let p_w8 = resolve_on_volta(&cfg, &hw, &gptq8).unwrap();
+    let p_awq = resolve_on_volta(&cfg, &hw, &awq).unwrap();
+    let p_iq3s = resolve_on_volta(&cfg, &hw, &gguf_iq3s).unwrap();
 
     assert_eq!(
         p_awq.kernels.gemm,
@@ -531,7 +532,7 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
     };
     // Default DCP=2 for Qwen4-MoE (2 KV heads on TP=4) on both 4x32GB and 4x16GB V100:
     // +61% KV/prefix-cache capacity (>1.48M tokens at C=32) + 0.5x KV HBM reads!
-    let p_fp16_dcp = SM70ExecutionPlan::resolve(&cfg, &hw, &q4).unwrap();
+    let p_fp16_dcp = resolve_on_volta(&cfg, &hw, &q4).unwrap();
     assert_eq!(p_fp16_dcp.dcp_size, 2);
     assert_eq!(p_fp16_dcp.dcp_rank(0), 0);
     assert_eq!(p_fp16_dcp.dcp_rank(1), 1);
@@ -541,9 +542,9 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
     assert_eq!(p_fp16_dcp.vram.kv_block_bytes, 133_120);
 
     cfg.kv_codec = KvCodecKind::Fp8E4m3;
-    let p_fp8_dcp = SM70ExecutionPlan::resolve(&cfg, &hw, &q4).unwrap();
+    let p_fp8_dcp = resolve_on_volta(&cfg, &hw, &q4).unwrap();
     cfg.kv_codec = KvCodecKind::Int8PerTokenHead;
-    let p_int8_dcp = SM70ExecutionPlan::resolve(&cfg, &hw, &q4).unwrap();
+    let p_int8_dcp = resolve_on_volta(&cfg, &hw, &q4).unwrap();
     assert_eq!(p_fp8_dcp.vram.kv_block_bytes, 72_960);
     assert_eq!(p_int8_dcp.vram.kv_block_bytes, 72_960);
     assert_eq!(p_fp8_dcp.kv_codec, KvCodecKind::Fp8E4m3);
@@ -560,18 +561,18 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
 
     // Explicit DCP disable matches exact unsharded block sizes (215_040 / 114_560)
     cfg.kv_codec = KvCodecKind::Fp16;
-    let p_fp16_nodcp = SM70ExecutionPlan::resolve_with_dcp(&cfg, &hw, &q4, false).unwrap();
+    let p_fp16_nodcp = resolve_on_volta_with(&cfg, &hw, &q4, false, Default::default()).unwrap();
     assert_eq!(p_fp16_nodcp.dcp_size, 1);
     assert!(!p_fp16_nodcp.manifest_string().contains("DCP="));
     assert_eq!(p_fp16_nodcp.vram.kv_block_bytes, 215_040);
     assert!(p_fp16_dcp.vram.num_kv_blocks > p_fp16_nodcp.vram.num_kv_blocks * 15 / 10);
 
     cfg.kv_codec = KvCodecKind::Fp8E4m3;
-    let p_fp8_nodcp = SM70ExecutionPlan::resolve_with_dcp(&cfg, &hw, &q4, false).unwrap();
+    let p_fp8_nodcp = resolve_on_volta_with(&cfg, &hw, &q4, false, Default::default()).unwrap();
     assert_eq!(p_fp8_nodcp.vram.kv_block_bytes, 114_560);
 
     cfg.kv_codec = KvCodecKind::Nvfp4Planar;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &hw, &q4).is_err());
+    assert!(resolve_on_volta(&cfg, &hw, &q4).is_err());
 
     // Qwen3.5-35B-MoE (full_attention + 1 MTP layer, 2 KV heads on TP=4): DCP=2 gives exact 2x KV capacity!
     let mut layer_types = Vec::with_capacity(40);
@@ -611,8 +612,8 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
     cfg.kv_codec = KvCodecKind::Fp16;
     cfg.max_concurrency = 16;
     cfg.mtp_steps = 4;
-    let q35_dcp = SM70ExecutionPlan::resolve_with_dcp(&cfg, &hw, &q35_moe, true).unwrap();
-    let q35_nodcp = SM70ExecutionPlan::resolve_with_dcp(&cfg, &hw, &q35_moe, false).unwrap();
+    let q35_dcp = resolve_on_volta_with(&cfg, &hw, &q35_moe, true, Default::default()).unwrap();
+    let q35_nodcp = resolve_on_volta_with(&cfg, &hw, &q35_moe, false, Default::default()).unwrap();
     assert_eq!(q35_dcp.dcp_size, 2);
     assert_eq!(
         q35_dcp.vram.kv_block_bytes * 2,
@@ -638,8 +639,7 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
         stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         ..Default::default()
     };
-    let resolve =
-        |devices: &[DeviceInfo]| SM70ExecutionPlan::resolve(&cfg, devices, &qwen35_dense_cfg());
+    let resolve = |devices: &[DeviceInfo]| resolve_on_volta(&cfg, devices, &qwen35_dense_cfg());
     let original = resolve(&hw).unwrap().vram;
     hw[3].free_vram_bytes = Some(0);
     assert_eq!(
@@ -681,8 +681,7 @@ fn actual_capacity_checks_explicit_limit_and_auto_excludes_graph_padding() {
         max_context: 8192,
         ..Default::default()
     };
-    let mut plan =
-        SM70ExecutionPlan::resolve(&cfg, &full_mesh_v100s(4), &qwen35_dense_cfg()).unwrap();
+    let mut plan = resolve_on_volta(&cfg, &full_mesh_v100s(4), &qwen35_dense_cfg()).unwrap();
     let n = cfg.max_context.div_ceil(cfg.block_size);
     plan.reconcile_context(&cfg, n).unwrap();
     assert!(
@@ -708,7 +707,7 @@ fn rsi_0048_manifest_labels_kv_codec_as_pre_load_estimate() {
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..Default::default()
     };
-    let q4 = SM70ExecutionPlan::resolve(&cfg, &hw4, &qwen4_moe_cfg()).unwrap();
+    let q4 = resolve_on_volta(&cfg, &hw4, &qwen4_moe_cfg()).unwrap();
     let manifest = q4.manifest_string();
     let kv_line = manifest
         .lines()
@@ -744,8 +743,8 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let p32_nvfp4 = SM70ExecutionPlan::resolve(&cfg32, &hw32, &q35_nvfp4).unwrap();
-    let p32_fp8 = SM70ExecutionPlan::resolve(&cfg32, &hw32, &q38_fp8).unwrap();
+    let p32_nvfp4 = resolve_on_volta(&cfg32, &hw32, &q35_nvfp4).unwrap();
+    let p32_fp8 = resolve_on_volta(&cfg32, &hw32, &q38_fp8).unwrap();
     assert_eq!(p32_nvfp4.prefill_chunk, 4096);
     assert_eq!(p32_fp8.prefill_chunk, 4096);
     assert!(p32_nvfp4.vram.kv_capacity_tokens >= 131_072);
@@ -762,7 +761,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let p16_90 = SM70ExecutionPlan::resolve(&cfg16_90, &hw16, &q35_nvfp4).unwrap();
+    let p16_90 = resolve_on_volta(&cfg16_90, &hw16, &q35_nvfp4).unwrap();
     assert_eq!(p16_90.prefill_chunk, 2048);
     assert!(p16_90.vram.num_kv_blocks >= 512);
     assert!(p16_90.prefill_lane.chunk_full <= p16_90.prefill_chunk);
@@ -771,7 +770,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
         gpu_memory_util: 0.88,
         ..cfg16_90
     };
-    let p16_88 = SM70ExecutionPlan::resolve(&cfg16_88, &hw16, &q35_nvfp4).unwrap();
+    let p16_88 = resolve_on_volta(&cfg16_88, &hw16, &q35_nvfp4).unwrap();
     assert_eq!(p16_88.prefill_chunk, 1024);
     assert!(p16_88.vram.num_kv_blocks >= 512);
     assert!(p16_88.prefill_lane.chunk_full <= p16_88.prefill_chunk);

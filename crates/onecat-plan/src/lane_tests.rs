@@ -142,6 +142,19 @@ fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
     assert!(reason.contains("main-stream chunked prefill"));
     assert_eq!(v100.estimated_vram_reserve_bytes, 0);
 
+    // Turing (RTX 8000, 72 SMs) leaves 8: the same threshold turns the lane off there.
+    let turing = DeviceInfo {
+        sm_minor: 5,
+        sm_count: 72,
+        total_vram_bytes: 48 * GIB,
+        name: "Quadro RTX 8000".into(),
+        ..gpu.clone()
+    };
+    let plan = PrefillLanePlan::resolve_for_plan(&cfg, &turing, &qwen4_cfg, true, 30 * GIB);
+    assert!(!plan.enabled);
+    let reason = plan.disabled_reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("8 SMs left"), "{reason}");
+
     // A100-108SM keeps the lane (44 SMs) beside the 64-SM Main Decode partition.
     let a100 = DeviceInfo {
         sm_major: 8,

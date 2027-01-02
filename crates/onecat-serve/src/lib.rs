@@ -173,10 +173,7 @@ impl ServeState {
             ops_cfg.audio_bridge.projector_dir.clone(),
         ) {
             (Some(w_dir), Some(p_dir)) => {
-                let dev_id = ops_cfg
-                    .audio_bridge
-                    .audio_device_id
-                    .unwrap_or_else(|| engine.plan().devices.last().copied().unwrap_or(0));
+                let dev_id = cfg.audio_tower_device(ops_cfg.audio_bridge.audio_device_id);
                 match audio_tower_worker::AudioTowerHandle::spawn(
                     dev_id,
                     w_dir.clone(),

@@ -7,6 +7,50 @@ use onecat_plan::StageLayout;
 
 use super::{Cli, Commands, StageArgs};
 
+/// The card that selects the backend library is the first card of the process's own pipeline
+/// stage. `--devices 1,3,4,0,2` is the development host: stages 0 to 2 on V100, 3 and 4 on Turing.
+#[test]
+fn the_backend_card_is_the_first_card_of_the_own_stage() {
+    let card = |args: &[&str]| {
+        Cli::try_parse_from(["onecat"].into_iter().chain(args.iter().copied()))
+            .unwrap()
+            .command
+            .backend_card()
+    };
+    let pipeline = ["--model", "/m", "--tp", "1", "--pp", "5", "--devices"];
+    for command in ["serve", "bench"] {
+        for (pp_stage, expected) in [("0", 1), ("1", 3), ("2", 4), ("3", 0), ("4", 2)] {
+            let mut args = vec![command];
+            args.extend(pipeline);
+            args.extend(["1,3,4,0,2", "--pp-stage", pp_stage]);
+            assert_eq!(card(&args).unwrap(), Some(expected), "{command} {pp_stage}");
+        }
+        // Two cards per stage: the stage's first one.
+        let tp2 = [command, "--model", "/m", "--tp", "2", "--pp", "2"];
+        let mut args = tp2.to_vec();
+        args.extend(["--devices", "4,5,0,1", "--pp-stage", "1"]);
+        assert_eq!(card(&args).unwrap(), Some(0));
+        // A process that lists only its own stage's cards, and one without pipeline stages.
+        let mut args = vec![command];
+        args.extend(pipeline);
+        args.extend(["2", "--pp-stage", "4"]);
+        assert_eq!(card(&args).unwrap(), Some(2));
+        let single = [command, "--model", "/m", "--devices", "3,4"];
+        assert_eq!(card(&single).unwrap(), Some(3));
+        // Without a card list the loader keeps its default, the first visible card.
+        assert_eq!(card(&[command, "--model", "/m"]).unwrap(), None);
+    }
+    // `plan` plans the stage `--pp-stage` names, stage 0 without it; the commands without a card
+    // list name no card.
+    let mut args = vec!["plan"];
+    args.extend(pipeline);
+    args.push("1,3,4,0,2");
+    assert_eq!(card(&args).unwrap(), Some(1));
+    args.extend(["--pp-stage", "3"]);
+    assert_eq!(card(&args).unwrap(), Some(0));
+    assert_eq!(card(&["doctor"]).unwrap(), None);
+}
+
 /// The stage flags of `onecat <command> --model m --out o <flags>` (`--out` only for `pack`).
 fn stage_args_of(command: &str, flags: &[&str]) -> Result<StageArgs, clap::Error> {
     let out: &[&str] = if command == "pack" {

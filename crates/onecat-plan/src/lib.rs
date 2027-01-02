@@ -45,7 +45,8 @@ pub use accel::{
     LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, pack_has_dflash2,
 };
 pub use backend::{
-    ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
+    ArchBackend, BackendCapabilities, backend_mismatch, ensure_backend_serves_stage,
+    resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::VISION_WORKSPACE_HEADROOM_BYTES;

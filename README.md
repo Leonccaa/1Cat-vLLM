@@ -165,6 +165,23 @@ onecat doctor
 
 OpenAI Chat Completions, Responses and Anthropic Messages all stream tool arguments incrementally. Connect Claude Code, Cursor or Open WebUI through the gateway. The OpenAI-compatible base URL is `http://127.0.0.1:18000/v1` and Prometheus metrics are at `/metrics`. The gateway also supports MCP and dynamic LoRA.
 
+### Build for SM75
+
+The v2.1.0 packages and tag do not contain the Turing backend. For Turing cards (for example Quadro RTX 8000), build `lib1cat_sm75.so` from `main`:
+
+```bash
+git clone https://github.com/1CatAI/1CatRT.git
+cd 1CatRT
+cmake -S csrc/sm75 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sm75 --target 1cat_sm75 -j 8
+
+export ONECAT_SM75_LIB_DIR="$PWD/build/sm75"
+cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
+./crates/target/release/onecat doctor
+```
+
+One `onecat` binary serves both architectures. Each process loads the library of the first card of its own pipeline stage (`--devices`, `--pp-stage`), without `--devices` of the first visible card. The cards of one stage have to be of one architecture.
+
 ### Build for SM86
 
 The v2.1.0 packages ship only the SM70 backend. For RTX 3090, use Linux x86_64 with CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 support and Rust 1.95.0.

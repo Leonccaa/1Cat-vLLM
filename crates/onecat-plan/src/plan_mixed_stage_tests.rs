@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Plans of pipelines whose stages have different tensor-parallel widths.
 
+use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use serde_json::json;
 
 use super::*;
@@ -68,7 +69,7 @@ fn small_deepseek(num_attention_heads: usize) -> ModelConfig {
 /// Plans without decode context parallelism, whose size follows the stage width (see
 /// `one_dcp_size_has_to_serve_every_stage`).
 fn plan_without_dcp(config: &EngineConfig, model: &ModelConfig) -> Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve_with_dcp(config, &cards(5), model, false)
+    resolve_on_volta_with(config, &cards(5), model, false, Default::default())
 }
 
 #[test]
@@ -210,7 +211,7 @@ fn heads_that_a_stage_width_does_not_divide_name_the_stage() {
 fn one_dcp_size_has_to_serve_every_stage() {
     let model = small_deepseek(64);
     // DeepSeek follows the stage width with its decode context parallelism: TP1 needs 1, TP2 2.
-    let err = SM70ExecutionPlan::resolve(
+    let err = resolve_on_volta(
         &mixed_config("1,2,2", DEVICE_ORDER.to_vec()),
         &cards(5),
         &model,
@@ -223,8 +224,7 @@ fn one_dcp_size_has_to_serve_every_stage() {
     );
     // Widths that resolve to the same DCP size plan with it: TP4 and TP8 both use DCP 4.
     let plan =
-        SM70ExecutionPlan::resolve(&mixed_config("4,8", (0..12).collect()), &cards(12), &model)
-            .unwrap();
+        resolve_on_volta(&mixed_config("4,8", (0..12).collect()), &cards(12), &model).unwrap();
     assert_eq!(plan.dcp_size, 4);
 }
 
@@ -235,7 +235,7 @@ fn disaggregated_prefill_decode_needs_equal_stage_widths() {
         pd_role: PdRole::Prefill,
         ..SchedulerPolicyConfig::default()
     };
-    let err = SM70ExecutionPlan::resolve_with_scheduler_config(
+    let err = resolve_on_volta_with(
         &mixed_config("1,2,2", DEVICE_ORDER.to_vec()),
         &cards(5),
         &model,

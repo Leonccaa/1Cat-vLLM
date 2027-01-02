@@ -289,6 +289,7 @@ impl GlmLoopConfig {
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::resolve_on_volta;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -296,7 +297,7 @@ mod tests {
     use onecat_ops::DeviceInfo;
     use serde_json::json;
 
-    use crate::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
+    use crate::{EngineConfig, KvCodecKind, ModelConfig};
 
     fn glm54_model_cfg() -> ModelConfig {
         ModelConfig::from_json_value(&json!({
@@ -424,7 +425,7 @@ mod tests {
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..EngineConfig::default()
         };
-        let p0 = SM70ExecutionPlan::resolve(&cfg_s0, &hw, &model).unwrap();
+        let p0 = resolve_on_volta(&cfg_s0, &hw, &model).unwrap();
         assert_eq!(p0.prefill_chunk, 4096, "S0 must keep prefill_chunk=4096");
         assert!(
             p0.vram.num_kv_blocks >= 8_193,
@@ -438,7 +439,7 @@ mod tests {
         );
 
         // Tighter VRAM util (0.92) still steps prefill_chunk down gracefully rather than OOMing.
-        let p0_tight = SM70ExecutionPlan::resolve(
+        let p0_tight = resolve_on_volta(
             &EngineConfig {
                 gpu_memory_util: 0.92,
                 ..cfg_s0.clone()
@@ -458,7 +459,7 @@ mod tests {
             mtp_steps: 5,
             ..cfg_s0
         };
-        let p3 = SM70ExecutionPlan::resolve(&cfg_s3, &hw, &model_s3).unwrap();
+        let p3 = resolve_on_volta(&cfg_s3, &hw, &model_s3).unwrap();
         assert_eq!(p3.prefill_chunk, 4096, "S3 must keep prefill_chunk=4096");
         assert!(p3.vram.num_kv_blocks >= 8_193);
 

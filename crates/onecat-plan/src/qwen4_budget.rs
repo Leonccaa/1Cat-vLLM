@@ -664,13 +664,14 @@ fn estimate_moe_prepack_ws(
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::resolve_on_volta;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use onecat_ops::DeviceInfo;
     use serde_json::json;
 
-    use crate::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
+    use crate::{EngineConfig, KvCodecKind, ModelConfig};
 
     use super::{GIB, MIB};
 
@@ -745,7 +746,7 @@ mod tests {
             mtp_steps: 4,
             ..EngineConfig::default()
         };
-        let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+        let plan = resolve_on_volta(&cfg, &hw, &model).unwrap();
         let _ = fs::remove_dir_all(&tmp);
         let raw_requested =
             ((hw[0].total_vram_bytes as f64) * f64::from(cfg.gpu_memory_util)) as u64;

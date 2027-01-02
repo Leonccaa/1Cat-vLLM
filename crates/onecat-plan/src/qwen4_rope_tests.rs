@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
+use crate::plan::resolve_on_volta;
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
@@ -386,8 +387,8 @@ fn other_models_keep_their_parsed_config() {
 fn gpu_only_and_unified_plans_share_one_policy() {
     let model = parse(&flash_next_json());
     for (max_context, factor) in [(0, 1.0), (262_144, 1.0), (524_288, 2.0), (1_048_576, 4.0)] {
-        let gpu = SM70ExecutionPlan::resolve(&engine_cfg(max_context), &v100s(), &model).unwrap();
-        let unified = SM70ExecutionPlan::resolve(
+        let gpu = resolve_on_volta(&engine_cfg(max_context), &v100s(), &model).unwrap();
+        let unified = resolve_on_volta(
             &EngineConfig {
                 hicache_cpu_gb: 64.0,
                 ..engine_cfg(max_context)
@@ -423,7 +424,7 @@ fn capacity_clamps_keep_the_requested_position_policy() {
         strict_plan: false,
         ..engine_cfg(524_288)
     };
-    let mut plan = SM70ExecutionPlan::resolve(&cfg, &v100s(), &model).unwrap();
+    let mut plan = resolve_on_volta(&cfg, &v100s(), &model).unwrap();
     let rope = plan.qwen4_rope;
     plan.reconcile_context(&cfg, 200_000 / plan.block_size)
         .unwrap();
@@ -432,7 +433,7 @@ fn capacity_clamps_keep_the_requested_position_policy() {
 
     // Omitting --max-context still limits the instance to resident capacity.
     let auto = engine_cfg(0);
-    let mut plan = SM70ExecutionPlan::resolve(&auto, &v100s(), &model).unwrap();
+    let mut plan = resolve_on_volta(&auto, &v100s(), &model).unwrap();
     plan.reconcile_context(&auto, 1_000).unwrap();
     assert_eq!(plan.max_context, 1_000 * plan.block_size);
     assert_eq!(plan.qwen4_rope.unwrap().yarn_factor, 1.0);
@@ -448,7 +449,7 @@ fn short_35b_plans_reject_undeclared_lengths_on_gpu_and_unified() {
                     hicache_cpu_gb,
                     ..engine_cfg(max_context)
                 };
-                SM70ExecutionPlan::resolve(&cfg, &v100s(), &model)
+                resolve_on_volta(&cfg, &v100s(), &model)
             };
             for max_context in [0, 262_144] {
                 let plan = plan(max_context).unwrap();
@@ -465,7 +466,7 @@ fn short_35b_plans_reject_undeclared_lengths_on_gpu_and_unified() {
 fn native_35b_plan_reaches_1m_without_scaling() {
     let model = parse(&qwen4_35b_json());
     for max_context in [0, MAX_POSITIONS] {
-        let plan = SM70ExecutionPlan::resolve(&engine_cfg(max_context), &v100s(), &model).unwrap();
+        let plan = resolve_on_volta(&engine_cfg(max_context), &v100s(), &model).unwrap();
         assert_eq!(plan.max_context, MAX_POSITIONS);
         assert_eq!(plan.qwen4_rope.unwrap().yarn_factor, 1.0);
         let json = serde_json::to_string(&plan).unwrap();

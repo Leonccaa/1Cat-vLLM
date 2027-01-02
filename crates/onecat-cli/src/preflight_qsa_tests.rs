@@ -52,7 +52,14 @@ fn sharded_qsa_index_is_admitted_from_raw_tensors() {
             qsa_index,
             ..Default::default()
         };
-        resolve_preflight_plan_with_scheduler(&pre, engine, Some(0), &full_mesh_v100s(2), policy)
+        resolve_preflight_plan_with_scheduler(
+            &pre,
+            engine,
+            Some(0),
+            &full_mesh_v100s(2),
+            policy,
+            &onecat_plan::ArchBackend::Sm70.backend_info(),
+        )
     };
     let plan = |name: &str, tensors: &[(&str, Vec<usize>)], qsa_index| {
         plan_from(name, "", tensors, qsa_index)

@@ -115,7 +115,13 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         stage_layout: onecat_plan::StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
-    let mut plan = SM70ExecutionPlan::resolve(&one_gpu, &[device], &qwen2_dense_cfg()).unwrap();
+    let mut plan = SM70ExecutionPlan::resolve_for_arch(
+        onecat_plan::ArchBackend::Sm70,
+        &one_gpu,
+        &[device],
+        &qwen2_dense_cfg(),
+    )
+    .unwrap();
     plan.enable_prefix_cache = true;
     plan.stage_layout = onecat_plan::StageLayout::uniform(plan.tp_size(), 2).unwrap();
     plan.max_concurrency = ACTIVE_STATE_SLOTS;

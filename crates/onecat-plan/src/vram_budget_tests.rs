@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Unit tests for exact Qwen4/Flash-Next VRAM budgeting, VRAM-aware default
 // concurrency (`RSI-0094`), explicit override preservation, and actionable capacity warnings.
 
+use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,7 +253,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let auto_plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw, &model).unwrap();
+    let auto_plan = resolve_on_volta(&auto_cfg, &hw, &model).unwrap();
     assert_eq!(auto_plan.max_concurrency, 32);
     assert_eq!(auto_plan.kv_codec, KvCodecKind::Fp16);
     assert_eq!(auto_plan.max_context, 262_144);
@@ -265,7 +266,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     );
 
     // 2. Explicit `--max-concurrency 4`: ~600K without the lane (4x V100-32GB measured 405,344 with it).
-    let c4_plan = SM70ExecutionPlan::resolve(
+    let c4_plan = resolve_on_volta(
         &EngineConfig {
             max_concurrency: 4,
             ..auto_cfg.clone()
@@ -286,7 +287,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     // 3. Explicit `--max-concurrency 64`: MUST be respected verbatim and never silently change KV.
     //    Because true pre-lane free VRAM is ~2.04 GiB, Mini-PD cleanly disables instead of
     //    starving KV down to 100K/0 prefix slots!
-    let c64_plan = SM70ExecutionPlan::resolve(
+    let c64_plan = resolve_on_volta(
         &EngineConfig {
             max_concurrency: 64,
             ..auto_cfg.clone()
@@ -302,7 +303,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert!(c64_plan.vram.kv_capacity_tokens >= 262_144);
 
     // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 32.
-    let raw_plan = SM70ExecutionPlan::resolve(
+    let raw_plan = resolve_on_volta(
         &EngineConfig {
             pack_dir: Default::default(),
             ..auto_cfg
@@ -336,10 +337,10 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     };
 
     // 7B AWQ TP4 and TP2 stay at 64.
-    let p_7b_tp4 = SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen25_7b_awq_cfg()).unwrap();
+    let p_7b_tp4 = resolve_on_volta(&auto_tp4, &hw32_4, &qwen25_7b_awq_cfg()).unwrap();
     assert_eq!(p_7b_tp4.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_7b_tp4.max_context, 32_768);
-    let p_7b_tp2 = SM70ExecutionPlan::resolve(
+    let p_7b_tp2 = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             ..auto_tp4.clone()
@@ -351,11 +352,10 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_7b_tp2.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
 
     // 27B NVFP4 TP4 & TP2 on 32GB stay at 64 with full 262,144 context.
-    let p_27b_tp4 =
-        SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen35_27b_nvfp4_cfg()).unwrap();
+    let p_27b_tp4 = resolve_on_volta(&auto_tp4, &hw32_4, &qwen35_27b_nvfp4_cfg()).unwrap();
     assert_eq!(p_27b_tp4.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_27b_tp4.max_context, 262_144);
-    let p_27b_tp2 = SM70ExecutionPlan::resolve(
+    let p_27b_tp2 = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             ..auto_tp4.clone()
@@ -368,10 +368,10 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_27b_tp2.max_context, 262_144);
 
     // 35B FP8 on 4x32GB and 35B NVFP4 on 4x16GB stay at 64 with full 262,144 context.
-    let p_35b_fp8 = SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen4_35b_cfg(false)).unwrap();
+    let p_35b_fp8 = resolve_on_volta(&auto_tp4, &hw32_4, &qwen4_35b_cfg(false)).unwrap();
     assert_eq!(p_35b_fp8.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_35b_fp8.max_context, 262_144);
-    let p_35b_nv16 = SM70ExecutionPlan::resolve(&auto_tp4, &hw16_4, &qwen4_35b_cfg(true)).unwrap();
+    let p_35b_nv16 = resolve_on_volta(&auto_tp4, &hw16_4, &qwen4_35b_cfg(true)).unwrap();
     assert_eq!(p_35b_nv16.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_35b_nv16.max_context, 262_144);
 }
@@ -505,7 +505,7 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    let plan = resolve_on_volta(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.vram.kv_block_bytes, 188 * 1024);
     // No Mini-PD lane on V100-80SM (16 SMs beside HC partition): resolves to 32.
     assert_eq!(plan.max_concurrency, 32);
@@ -582,9 +582,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         prefill_lane: true,
         ..Default::default()
     };
-    let plan_nv =
-        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg_nv, &hw_nv, &model, true, lane_on)
-            .unwrap();
+    let plan_nv = resolve_on_volta_with(&cfg_nv, &hw_nv, &model, true, lane_on).unwrap();
     assert!(plan_nv.prefill_lane.enabled);
     assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
 
@@ -603,7 +601,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan_ring = SM70ExecutionPlan::resolve(&cfg_ring, &hw_pcie, &model).unwrap();
+    let plan_ring = resolve_on_volta(&cfg_ring, &hw_pcie, &model).unwrap();
     assert!(!plan_ring.prefill_lane.enabled);
     assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
     assert!(plan_ring.vram.num_kv_blocks > 100_000);
@@ -624,7 +622,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw_pcie16, &qwen4_35b_cfg(true)).unwrap();
+    let plan = resolve_on_volta(&cfg, &hw_pcie16, &qwen4_35b_cfg(true)).unwrap();
     assert!(plan.vram.num_kv_blocks >= 4096);
     assert!(plan.vram.kv_capacity_tokens >= 32_768);
 
@@ -634,7 +632,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
     for d in &mut hw_busy {
         d.free_vram_bytes = Some(6 * GIB);
     }
-    let err = SM70ExecutionPlan::resolve(&cfg, &hw_busy, &qwen4_35b_cfg(true))
+    let err = resolve_on_volta(&cfg, &hw_busy, &qwen4_35b_cfg(true))
         .unwrap_err()
         .to_string();
     assert!(err.contains("insufficient VRAM for KV cache"), "{err}");
@@ -657,7 +655,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let nv16_plan = SM70ExecutionPlan::resolve(&nv16_cfg, &hw_nv16, &qwen4_35b_cfg(true)).unwrap();
+    let nv16_plan = resolve_on_volta(&nv16_cfg, &hw_nv16, &qwen4_35b_cfg(true)).unwrap();
     assert!(
         nv16_plan.vram.usable_vram_bytes <= 14_150 * MIB,
         "16GB NVLink usable budget must reserve >=1.7 GiB physical headroom, got {} MiB",
@@ -686,7 +684,7 @@ fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
             compact_prefill_lane,
             ..Default::default()
         };
-        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, hw, &model, true, scheduler).unwrap()
+        resolve_on_volta_with(&cfg, hw, &model, true, scheduler).unwrap()
     };
     let base = resolve(&hw, false);
     let compact = resolve(&hw, true);
@@ -745,7 +743,7 @@ fn sharded_index_frees_kv_blocks_and_never_shares_host_copies() {
             qsa_index,
             ..Default::default()
         };
-        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, &hw, &model, dcp, scheduler)
+        resolve_on_volta_with(&cfg, &hw, &model, dcp, scheduler)
     };
     let [full, fp16, int8] = [
         QsaIndexMode::ReplicatedFp16,
@@ -793,7 +791,7 @@ fn sharded_index_needs_a_qsa_model() {
         qsa_index: QsaIndexMode::ShardedFp16,
         ..Default::default()
     };
-    let err = SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, &hw, &model, true, sched)
+    let err = resolve_on_volta_with(&cfg, &hw, &model, true, sched)
         .unwrap_err()
         .to_string();
     assert!(err.contains("QSA indexer"), "{err}");

@@ -11,7 +11,7 @@ use onecat_engine::{
     SpecGpuTimingSample, SpecGpuTimingSummary, SpecTelemetryStats, TokenOutput,
 };
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{ArchBackend, EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -590,9 +590,12 @@ fn rsi_0055_bench_max_concurrency_parsing_validation_and_serve_plan_parity() {
             max_concurrency: resolve_bench_max_concurrency(1, None).unwrap(),
             ..bench_c1_cfg.clone()
         };
-        let p_serve = SM70ExecutionPlan::resolve(&serve_cfg, &hw1, &q27).unwrap();
-        let p_bench_c1 = SM70ExecutionPlan::resolve(&bench_c1_cfg, &hw1, &q27).unwrap();
-        let p_bench_def = SM70ExecutionPlan::resolve(&bench_def_cfg, &hw1, &q27).unwrap();
+        let resolve = |cfg: &EngineConfig| {
+            SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, cfg, &hw1, &q27).unwrap()
+        };
+        let p_serve = resolve(&serve_cfg);
+        let p_bench_c1 = resolve(&bench_c1_cfg);
+        let p_bench_def = resolve(&bench_def_cfg);
 
         assert_eq!(p_bench_c1.max_concurrency, 1);
         assert_eq!(p_bench_c1.max_context, p_serve.max_context);

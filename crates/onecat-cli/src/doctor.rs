@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use onecat_ops::{
     BackendInfo, DeviceInfo, probe_all_devices, query_backend_info, verify_abi_version,
 };
-use onecat_plan::backend::{ArchBackend, BackendCapabilities};
+use onecat_plan::backend::{ArchBackend, BackendCapabilities, backend_mismatch};
 use serde_json::{Value, json};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -88,9 +88,8 @@ fn build_doctor_report(
 
     for g in gpus {
         let target_backend = ArchBackend::from_compute_capability(g.sm_major, g.sm_minor);
-        let gpu_sm = (g.sm_major.max(0) as u32) * 10 + (g.sm_minor.max(0) as u32);
-        let matches_loaded = gpu_sm >= backend.min_sm && gpu_sm <= backend.max_sm;
-        if !matches_loaded {
+        // The planner and the engine apply the same check.
+        if backend_mismatch(backend, g).is_some() {
             has_arch_mismatch = true;
             if let Some(target) = target_backend {
                 let lib = target.backend_lib_name();
@@ -360,6 +359,8 @@ mod tests {
                 "fp8_emulated",
                 "lora_bgmv",
                 "moe_geglu",
+                "green_ctx_lane",
+                "kv_tq4_qsa_d256",
             ]
         );
         let sm90 = capability_flag_names(BackendCapabilities::baseline_for_arch(ArchBackend::Sm90));
@@ -431,6 +432,42 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("lib1cat_sm90.so"))
         );
+    }
+
+    #[test]
+    fn doctor_report_is_healthy_when_every_gpu_matches_the_turing_backend() {
+        let backend = BackendInfo {
+            abi_version: onecat_ops::ONECAT_ABI_VERSION,
+            min_sm: 75,
+            max_sm: 75,
+            caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm75).bits(),
+            arch_name: "sm75".to_string(),
+            backend_lib: "lib1cat_sm75.so".to_string(),
+        };
+        let rtx = vec![
+            sample_gpu(0, "Quadro RTX 8000", 7, 5),
+            sample_gpu(1, "Quadro RTX 8000", 7, 5),
+        ];
+        let report =
+            build_doctor_report(onecat_ops::ONECAT_ABI_VERSION, &backend, None, &rtx, 1200);
+        assert_eq!(report.json_payload["healthy"], true);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            report.json_payload["gpus"][0]["target_backend_lib"],
+            "lib1cat_sm75.so"
+        );
+
+        // A V100 next to the Turing GPUs is served by the other library.
+        let mixed = vec![
+            sample_gpu(0, "Quadro RTX 8000", 7, 5),
+            sample_gpu(1, "Tesla V100-SXM2-32GB", 7, 0),
+        ];
+        let report =
+            build_doctor_report(onecat_ops::ONECAT_ABI_VERSION, &backend, None, &mixed, 1200);
+        assert_eq!(report.json_payload["healthy"], false);
+        assert!(report.warnings.iter().any(|w| {
+            w.contains("loaded backend lib1cat_sm75.so supports SM75..=SM75; matching backend plugin: lib1cat_sm70.so")
+        }));
     }
 
     #[test]

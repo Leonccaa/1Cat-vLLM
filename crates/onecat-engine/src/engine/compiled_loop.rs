@@ -12,9 +12,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use onecat_models::ModelRecipe;
-use onecat_ops::{BackendInfo, CompiledCreateParams, CompiledRunner, DeviceInfo};
+use onecat_ops::{CompiledCreateParams, CompiledRunner};
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -31,34 +31,6 @@ use super::telemetry::{ResidentKvSummary, StartupBreakdown};
 use super::types::{ControlCmd, EngineStats, SharedState};
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Validates CUDA compute capability range for SM-gated backends (`min_sm == max_sm == 0` skips).
-pub(super) fn validate_backend_sm_range(
-    backend_info: &BackendInfo,
-    devices: &[i32],
-    hw_infos: &[DeviceInfo],
-) -> Result<()> {
-    if backend_info.min_sm == 0 && backend_info.max_sm == 0 {
-        return Ok(());
-    }
-    for &dev in devices {
-        if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
-            let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
-            if sm < backend_info.min_sm || sm > backend_info.max_sm {
-                bail!(
-                    "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
-                    hw.device_id,
-                    hw.name,
-                    sm,
-                    backend_info.backend_lib,
-                    backend_info.min_sm,
-                    backend_info.max_sm
-                );
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Boots a compiled-graph backend (`ONECAT_CAP_COMPILED_GRAPH_BACKEND`) and returns a standard
 /// [`OnecatEngine`] consumed transparently by `onecat-serve` and `onecat-cli`.

@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use onecat_plan::{StageLayout, VALID_TP_WIDTHS};
+use onecat_ops::{BackendInfo, DeviceInfo};
+use onecat_plan::{StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
     GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
@@ -30,7 +31,8 @@ pub(crate) struct PackOverlayArgs {
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
 /// 1. Explicit `--devices` length if provided.
 /// 2. Existing `.1cw` pack header (`rank0.1cw`) `tp_size` if pointing at a packed directory.
-/// 3. Largest valid width (`VALID_TP_WIDTHS`) <= visible SM70 GPU count (fallback `1`).
+/// 3. Largest valid width (`VALID_TP_WIDTHS`) <= the number of GPUs the loaded backend library
+///    serves (fallback `1`).
 pub(crate) fn resolve_auto_tp(
     explicit_tp: Option<usize>,
     devices: &[i32],
@@ -59,22 +61,28 @@ pub(crate) fn resolve_auto_tp(
             }
         }
     }
-    if let Ok(gpus) = onecat_ops::probe_all_devices() {
-        let native = gpus
-            .iter()
-            .filter(|g| {
-                onecat_plan::ArchBackend::from_compute_capability(g.sm_major, g.sm_minor)
-                    .is_some_and(onecat_plan::ArchBackend::is_native_cuda)
-            })
-            .count();
-        let count = if native > 0 { native } else { gpus.len() };
-        for tp in VALID_TP_WIDTHS.into_iter().rev() {
-            if count >= tp {
-                return tp;
-            }
-        }
+    if let (Ok(gpus), Ok(backend)) = (
+        onecat_ops::probe_all_devices(),
+        onecat_ops::query_backend_info(),
+    ) {
+        return auto_tp_for_gpus(&gpus, &backend);
     }
     1
+}
+
+/// Largest valid TP width (`VALID_TP_WIDTHS`) <= the number of GPUs the loaded backend library
+/// serves; the same check as the planner (`backend_mismatch`), so a mixed host counts only the
+/// cards of the library's architecture.
+fn auto_tp_for_gpus(gpus: &[DeviceInfo], backend: &BackendInfo) -> usize {
+    let served = gpus
+        .iter()
+        .filter(|g| backend_mismatch(backend, g).is_none())
+        .count();
+    VALID_TP_WIDTHS
+        .into_iter()
+        .rev()
+        .find(|&tp| served >= tp)
+        .unwrap_or(1)
 }
 
 /// Only apply the DFlash2 default when the caller omitted the draft width.
@@ -690,5 +698,54 @@ mod tests {
         assert!(format_pack_done_line(&make(false, true)).contains("| mtp=false dflash2=true |"));
         assert!(format_pack_done_line(&make(false, false)).contains("| mtp=false dflash2=false |"));
         assert!(format_pack_done_line(&make(true, true)).contains("| mtp=true dflash2=true |"));
+    }
+
+    fn gpu(device_id: i32, sm_major: i32, sm_minor: i32) -> DeviceInfo {
+        DeviceInfo {
+            device_id,
+            sm_major,
+            sm_minor,
+            sm_count: 80,
+            sm_clock_mhz: 1530,
+            mem_clock_mhz: 877,
+            total_vram_bytes: 32 << 30,
+            free_vram_bytes: Some(31 << 30),
+            nvlink_peers_mask: 0,
+            ecc_uncorrected: 0,
+            name: format!("gpu{device_id}"),
+        }
+    }
+
+    #[test]
+    fn auto_tp_counts_only_the_cards_the_linked_library_serves() {
+        use onecat_plan::ArchBackend;
+        // Three sm_70 cards plus two sm_75 cards in one host.
+        let mixed = [
+            gpu(0, 7, 0),
+            gpu(1, 7, 0),
+            gpu(2, 7, 0),
+            gpu(3, 7, 5),
+            gpu(4, 7, 5),
+        ];
+        assert_eq!(
+            auto_tp_for_gpus(&mixed, &ArchBackend::Sm70.backend_info()),
+            2
+        );
+        assert_eq!(
+            auto_tp_for_gpus(&mixed, &ArchBackend::Sm75.backend_info()),
+            2
+        );
+        assert_eq!(
+            auto_tp_for_gpus(&mixed[..3], &ArchBackend::Sm75.backend_info()),
+            1
+        );
+        assert_eq!(
+            auto_tp_for_gpus(&mixed[..4], &ArchBackend::Sm70.backend_info()),
+            2
+        );
+        assert_eq!(
+            auto_tp_for_gpus(&mixed[3..], &ArchBackend::Sm70.backend_info()),
+            1
+        );
     }
 }

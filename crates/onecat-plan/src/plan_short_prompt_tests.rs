@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Planner tests of the short-prompt chunk cap: it is checked against the chunk the
 // planner resolves, which can be lower than the requested one.
 
+use crate::plan::resolve_on_volta_with;
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
@@ -80,7 +81,7 @@ fn policy(chunk_tokens: Option<usize>) -> SchedulerPolicyConfig {
 }
 
 fn resolve(chunk_tokens: Option<usize>) -> anyhow::Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve_with_scheduler_config(
+    resolve_on_volta_with(
         &config(),
         &two_16gb_v100s(),
         &qwen35_dense_cfg(),

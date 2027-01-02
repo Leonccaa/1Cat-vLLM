@@ -297,7 +297,8 @@ mod tests {
             kv_codec: KvCodecKind::Fp16,
             ..EngineConfig::default()
         };
-        SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap()
+        SM70ExecutionPlan::resolve_for_arch(onecat_plan::ArchBackend::Sm70, &cfg, &hw, &model)
+            .unwrap()
     }
 
     #[test]

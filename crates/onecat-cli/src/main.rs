@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
 mod audit_ptx;
+mod backend_card;
 mod bench;
 mod bench_report;
 mod cache_cmd;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use onecat_engine::OnecatEngine;
+use onecat_ops::query_backend_info;
 use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
@@ -59,6 +61,11 @@ async fn main() -> Result<()> {
         Commands::Serve { stage, .. } | Commands::Bench { stage, .. } if stage.is_single_stage()
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
+    }
+    // Before the first backend call: the first card of this process's pipeline stage selects the
+    // backend library that the ABI check loads.
+    if let Some(card) = cli.command.backend_card()? {
+        onecat_ops::select_backend_card(card)?;
     }
     onecat_ops::verify_abi_version()?;
     match cli.command {
@@ -251,8 +258,14 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
-            let plan =
-                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
+            let plan = resolve_preflight_plan_with_scheduler(
+                &pre,
+                cfg,
+                mtp_steps,
+                &hw,
+                sched_policy,
+                &query_backend_info()?,
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -343,7 +356,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -509,7 +529,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(

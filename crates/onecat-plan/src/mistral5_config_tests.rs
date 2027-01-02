@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Unit tests for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
 // params.json & normalized config.json parsing, NoPE rotary_dim=0, DCP=4, accel, Mini-PD & VRAM.
 
+use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -305,7 +306,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw4, &mxfp4).unwrap();
+    let plan = resolve_on_volta(&auto_cfg, &hw4, &mxfp4).unwrap();
     assert_eq!(plan.model_family, ModelFamily::Mistral5);
     assert_eq!(plan.dcp_size, 4);
     assert_eq!(
@@ -340,9 +341,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         prefill_lane: true,
         ..Default::default()
     };
-    let lane_plan =
-        SM70ExecutionPlan::resolve_with_scheduler_config(&auto_cfg, &hw4, &mxfp4, true, lane_sched)
-            .unwrap();
+    let lane_plan = resolve_on_volta_with(&auto_cfg, &hw4, &mxfp4, true, lane_sched).unwrap();
     assert!(lane_plan.prefill_lane.enabled);
     assert_eq!(lane_plan.prefill_lane.chunk_full, 4096);
     assert_eq!(lane_plan.prefill_lane.chunk_restricted, 2048);
@@ -351,11 +350,11 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     assert!(plan.vram.num_kv_blocks > lane_plan.vram.num_kv_blocks);
 
     // Explicit DCP=1 yields exact 4x KV block bytes; supported KV codecs scale strictly.
-    let nodcp = SM70ExecutionPlan::resolve_with_dcp(&auto_cfg, &hw4, &mxfp4, false).unwrap();
+    let nodcp = resolve_on_volta_with(&auto_cfg, &hw4, &mxfp4, false, Default::default()).unwrap();
     assert_eq!(nodcp.dcp_size, 1);
     assert_eq!(nodcp.vram.kv_block_bytes, 4 * plan.vram.kv_block_bytes);
 
-    let fp8_plan = SM70ExecutionPlan::resolve(
+    let fp8_plan = resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Fp8E4m3,
             ..auto_cfg.clone()
@@ -364,7 +363,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         &mxfp4,
     )
     .unwrap();
-    let int8_plan = SM70ExecutionPlan::resolve(
+    let int8_plan = resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..auto_cfg.clone()
@@ -385,7 +384,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     let mut nv_val = official_nemochonk_params();
     nv_val["converted"] = json!({ "PackNvfp4RoutedExperts": true });
     let nvfp4 = from_mistral_params_value(&nv_val).unwrap();
-    let nv_plan = SM70ExecutionPlan::resolve(
+    let nv_plan = resolve_on_volta(
         &EngineConfig {
             mtp_steps: 0,
             ..auto_cfg
@@ -437,8 +436,8 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
 
     // 2. 4x32GB C=64 MTP3 honestly budgets physical candidate GDP slots (spec_b * (mtp_steps + 1)),
     //    down_rep_res and the QPN8/QPN4 LM head.
-    let plan32_mtp3 = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &mxfp4).unwrap();
-    let plan32_mtp0 = SM70ExecutionPlan::resolve(
+    let plan32_mtp3 = resolve_on_volta(&cfg_c64, &hw32, &mxfp4).unwrap();
+    let plan32_mtp0 = resolve_on_volta(
         &EngineConfig {
             mtp_steps: 0,
             ..cfg_c64.clone()
@@ -460,7 +459,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let mut wide_idx_val = official_nemochonk_params();
     wide_idx_val["dsa"]["head_dim"] = json!(256);
     let wide_idx = from_mistral_params_value(&wide_idx_val).unwrap();
-    let wide_plan = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &wide_idx).unwrap();
+    let wide_plan = resolve_on_volta(&cfg_c64, &hw32, &wide_idx).unwrap();
     assert_eq!(wide_plan.vram.kv_block_bytes, 46_656);
     assert_eq!(
         wide_plan.vram.kv_block_bytes - plan32_mtp3.vram.kv_block_bytes,
@@ -470,12 +469,12 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     // 4. 4x16GB: full 95B checkpoint fails cleanly (insufficient VRAM); a 256-expert text-only
     //    variant fits, clamps `spec_b` to 32 (< 24 GiB), and still budgets
     //    down_rep_res + QPN8/QPN4 + 32*(3+1) physical candidate GDP slots.
-    assert!(SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &mxfp4).is_err());
+    assert!(resolve_on_volta(&cfg_c64, &hw16, &mxfp4).is_err());
     let mut small16_val = official_nemochonk_params();
     small16_val["vision_encoder"] = Value::Null;
     small16_val["moe"]["num_experts"] = json!(256);
     let small16 = from_mistral_params_value(&small16_val).unwrap();
-    let plan16 = SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &small16).unwrap();
+    let plan16 = resolve_on_volta(&cfg_c64, &hw16, &small16).unwrap();
     let min_base_gdp_16 = ((64 + 5 + 32 * 4) as u64) * gdp_slot;
     assert!(plan16.vram.gdn_state_bytes >= min_base_gdp_16);
     assert!(plan16.vram.gdn_state_bytes < min_base_gdp_c64_mtp3);
@@ -542,7 +541,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     };
 
     // 1. Reject unsupported `nvfp4_planar` KV codec (tq4_nc is now supported).
-    let err = SM70ExecutionPlan::resolve(
+    let err = resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Nvfp4Planar,
             ..base_cfg.clone()
@@ -557,7 +556,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     assert!(err.contains("int8"), "missing int8 in: {err}");
 
     // 2. Reject `pp_size > 1` when `!family.supports_pipeline_parallel()`.
-    let pp_err = SM70ExecutionPlan::resolve(
+    let pp_err = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(4, 2).unwrap(),
             ..base_cfg.clone()
@@ -575,7 +574,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     // 3. Reject external DFlash2 on Mistral 5 in both `SM70ExecutionPlan` and `AccelerationRegistry`.
     let mut with_df = mxfp4.clone();
     with_df.has_dflash2 = true;
-    let df_err = SM70ExecutionPlan::resolve(&base_cfg, &hw4, &with_df)
+    let df_err = resolve_on_volta(&base_cfg, &hw4, &with_df)
         .unwrap_err()
         .to_string();
     assert!(

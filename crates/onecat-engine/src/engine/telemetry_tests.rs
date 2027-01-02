@@ -77,7 +77,7 @@ fn mock_qwen4_plan_16gb() -> SM70ExecutionPlan {
         ..EngineConfig::default()
     };
     let hw: Vec<DeviceInfo> = (0..4).map(mock_v100_16gb).collect();
-    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap()
+    SM70ExecutionPlan::resolve_for_arch(onecat_plan::ArchBackend::Sm70, &cfg, &hw, &model).unwrap()
 }
 
 #[test]

@@ -307,15 +307,21 @@ impl EngineConfig {
         self.stage_layout.split_cards(all).ok()
     }
 
-    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
-    /// process plans from the whole list (so all arrive at the same layer split) and uses only
-    /// its own stage's entries here; without pipeline parallelism it is the whole list.
+    /// The cards this process's pipeline stage runs on: its own stage's entries when the list
+    /// covers all stages, the whole list otherwise. A process plans its memory from these cards
+    /// only; the layer split depends only on the number of stages.
     pub fn stage_devices(&self) -> Vec<i32> {
         let all = self.resolved_devices();
         match self.stage_groups(&all) {
             Some(groups) => groups[self.pp_stage()].to_vec(),
             None => all,
         }
+    }
+
+    /// The card of the audio tower: the requested one, else the last card of this process's
+    /// pipeline stage.
+    pub fn audio_tower_device(&self, requested: Option<i32>) -> i32 {
+        requested.unwrap_or_else(|| self.stage_devices().last().copied().unwrap_or(0))
     }
 
     /// The card groups whose members exchange tensor-parallel collectives: one group per pipeline
@@ -511,5 +517,16 @@ mod tests {
         };
         assert_eq!(node.tp_groups(), vec![vec![6, 7]]);
         assert_eq!(node.stage_devices(), vec![6, 7]);
+    }
+
+    #[test]
+    fn audio_tower_takes_the_last_card_of_the_own_stage() {
+        let cfg = EngineConfig {
+            stage_layout: StageLayout::parse("1,2,2").unwrap().at_stage(1).unwrap(),
+            devices: vec![1, 3, 4, 0, 2],
+            ..EngineConfig::default()
+        };
+        assert_eq!(cfg.audio_tower_device(None), 4);
+        assert_eq!(cfg.audio_tower_device(Some(0)), 0);
     }
 }

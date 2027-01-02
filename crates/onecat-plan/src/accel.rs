@@ -301,7 +301,9 @@ impl AccelerationRegistry {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
     ) -> AccelerationProfile {
-        let selected_ids = config.resolved_devices();
+        // The cards this process runs, so its own library: other pipeline stages may be of
+        // another architecture.
+        let selected_ids = config.stage_devices();
         let selected_hw: Vec<&DeviceInfo> = selected_ids
             .iter()
             .filter_map(|&dev_id| hw_infos.iter().find(|h| h.device_id == dev_id))

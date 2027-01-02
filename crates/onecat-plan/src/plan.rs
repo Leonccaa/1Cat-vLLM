@@ -2,14 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
-use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use anyhow::{Context, Result, bail};
+use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
+use crate::backend::backend_mismatch;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::device_probe::measured_free_vram;
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
@@ -184,6 +185,21 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
+        let backend = onecat_ops::query_backend_info()?;
+        Self::resolve_for_backend(config, hw_infos, model_cfg, enable_dcp, scheduler, &backend)
+    }
+
+    /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
+    /// (the loaded library's `onecat_query_backend_info`). Every card of the process's own
+    /// pipeline stage must belong to the architecture of that library.
+    pub fn resolve_for_backend(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+        backend: &BackendInfo,
+    ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
@@ -238,7 +254,7 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // 1. Validate SM70 hardware & clocks & ECC
+        // 1. Validate that the own cards belong to the loaded backend library, clocks & ECC
         let strict_check = |msg: String, tag: &str| -> Result<()> {
             if config.strict_plan {
                 bail!("{msg} [{tag}]");
@@ -249,9 +265,15 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
-        // The cards of the other stages belong to other processes; this one plans its own memory.
+        // Every pipeline stage is its own process with its own backend library, so only its own
+        // cards are held against that library, and it plans its own memory; clocks and ECC below still
+        // look at all listed cards.
         let own_cards = config.stage_devices();
-        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let first = *selected_hw
+            .iter()
+            .find(|info| own_cards.first() == Some(&info.device_id))
+            .context("the process's pipeline stage has no card")?;
+        let first_sm = (first.sm_major, first.sm_minor);
         let is_non_sm = first_sm == (0, 0);
         let target_arch =
             crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
@@ -273,29 +295,12 @@ impl SM70ExecutionPlan {
                     scheduler.qsa_index.as_str()
                 );
             }
-            let supported_arch = (is_non_sm && info.sm_major == 0 && info.sm_minor == 0)
-                || gpu_arch.is_some_and(crate::backend::ArchBackend::is_native_cuda);
-            if !supported_arch {
+            if own_cards.contains(&info.device_id)
+                && let Some(reason) = backend_mismatch(backend, info)
+            {
                 strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta), SM75 (Turing), SM80 (Ampere A100), or SM86 (Ampere RTX 30 series)",
-                        info.device_id, info.name, info.sm_major, info.sm_minor
-                    ),
-                    "strict_plan=true forbids unsupported SM fallback",
-                )?;
-            } else if (info.sm_major, info.sm_minor) != first_sm {
-                strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
-                        info.device_id,
-                        info.name,
-                        info.sm_major,
-                        info.sm_minor,
-                        selected_hw[0].device_id,
-                        first_sm.0,
-                        first_sm.1
-                    ),
-                    "strict_plan=true forbids mixed-SM device groups",
+                    reason,
+                    "strict_plan=true forbids a GPU the loaded backend library does not serve",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -543,7 +548,6 @@ impl SM70ExecutionPlan {
         };
 
         // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
-        let first = selected_hw[0];
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
             &effective,
@@ -752,6 +756,12 @@ impl SM70ExecutionPlan {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "plan_backend_tests.rs"]
+mod backend_tests;
+#[cfg(test)]
+pub(crate) use backend_tests::{resolve_on_volta, resolve_on_volta_with};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
