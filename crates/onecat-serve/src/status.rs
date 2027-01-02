@@ -204,38 +204,7 @@ pub(crate) fn build_kv_status(
     })
 }
 
-/// Builds the `/v1/1cat/status` `model.speculative` payload (preserving all legacy fields while
-/// exposing true draft acceptance rate, pre/post-truncation counts, active-K distribution, and
-/// regular non-speculative decode separation).
-pub(crate) fn build_speculative_status(
-    spec_method: Option<&str>,
-    spec_dynamic: bool,
-    st: &EngineStats,
-) -> Option<Value> {
-    spec_method.filter(|_| st.mtp_steps > 0).map(|method| {
-        json!({
-            "method": method,
-            "num_speculative_tokens": st.mtp_steps,
-            "dynamic": spec_dynamic && st.mtp_steps > 1,
-            "rounds": st.mtp_rounds,
-            "spec_batch_rounds": st.spec.spec_batch_rounds,
-            "cost_samples_by_k": st.spec_cost_samples_by_k,
-            "cost_overrides": st.spec_cost_overrides,
-            "accepted_tokens": st.mtp_accepted_tokens,
-            "avg_accept_len": st.avg_accept_len,
-            "draft_proposed": st.spec.draft_proposed,
-            "draft_accepted": st.spec.draft_accepted,
-            "draft_delivered": st.spec.draft_delivered,
-            "verified_tokens": st.spec.verified_tokens,
-            "trimmed_tokens": st.spec.trimmed_tokens,
-            "draft_accept_rate": st.spec.draft_accept_rate(),
-            "draft_delivered_rate": st.spec.draft_delivered_rate(),
-            "rounds_by_k": st.spec.rounds_by_k,
-            "regular_decode_steps": st.spec.regular_decode_steps,
-            "regular_decode_tokens": st.spec.regular_decode_tokens,
-        })
-    })
-}
+pub(crate) use crate::metrics_spec::build_speculative_status;
 
 /// Builds the `/v1/1cat/status` `scheduler` payload exposing SGLang-aligned policy, phase,
 /// time split, preemption count, and rolling queue-wait / ITL latency percentiles.

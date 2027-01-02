@@ -211,6 +211,7 @@ impl Cluster {
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
+            suffix_drafter: crate::pp_worker::suffix_draft::HybridSuffixDrafter::new(false, 4),
             dspark_rounds: 0,
             dspark_accepted_tokens: 0,
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
@@ -425,4 +426,39 @@ fn hand_a_block_over(ending: Ending, slots: &[i32; 2], owner: NextOwner) -> bool
         .copies
         .iter()
         .any(|(at, src, dst)| *at > last_step && staging_of_ended.contains(src) && *dst == block)
+}
+
+#[test]
+fn hybrid_suffix_tracks_pp_prelaunch_and_drain_attribution() {
+    let mut cluster = Cluster::new(200);
+    cluster.coord.suffix_drafter =
+        crate::pp_worker::suffix_draft::HybridSuffixDrafter::new(true, 4);
+
+    let prompt: Vec<i32> = (0..11).map(|p| text(0, p, 200)).collect();
+    cluster.coord.seed_suffix_slot(0, 77, &prompt, &[]);
+    assert!(cluster.coord.suffix_slot_matches_seq(0, 77));
+    assert!(!cluster.coord.suffix_slot_matches_seq(0, 78));
+
+    cluster.prefill(0, 11);
+    for _ in 0..4 {
+        cluster.decode(&[0]);
+    }
+    // Trigger drain_in_flight() via a new prefill on slot 1 (completing the 5th prelaunched
+    // verify round into `prefetched_result`), then consume it + run one fresh decode round.
+    let prompt1: Vec<i32> = (0..9).map(|p| text(1, p, 200)).collect();
+    cluster.coord.seed_suffix_slot(1, 88, &prompt1, &[]);
+    cluster.prefill(1, 9);
+    cluster.decode(&[0]); // consumes prefetched round 5 without double-counting
+    cluster.decode(&[0]); // runs round 6 + prelaunches round 7
+
+    let st = cluster.coord.hybrid_suffix_stats();
+    assert!(st.is_active());
+    assert_eq!(st.suffix_rounds + st.dspark_only_rounds, 6);
+    assert!(st.dspark_only_draft_accepted > 0);
+
+    // Verify slot release drains in-flight round 7 and clears sequence ownership.
+    cluster.coord.release_finished_slot(0);
+    assert!(!cluster.coord.suffix_slot_matches_seq(0, 77));
+    let st_after = cluster.coord.hybrid_suffix_stats();
+    assert_eq!(st_after.suffix_rounds + st_after.dspark_only_rounds, 7);
 }

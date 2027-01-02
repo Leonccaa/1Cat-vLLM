@@ -37,6 +37,7 @@ mod stage_step_spec;
 mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
+pub(crate) mod suffix_draft;
 mod wire;
 mod wire_codec;
 mod wire_ext;
@@ -72,6 +73,7 @@ use tracing::{error, info, warn};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
+pub use self::suffix_draft::HybridSuffixStats;
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
 

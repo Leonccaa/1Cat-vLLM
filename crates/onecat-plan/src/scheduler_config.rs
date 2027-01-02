@@ -162,6 +162,9 @@ pub struct SchedulerPolicyConfig {
     /// Bound interactive PP queueing and overlap mixed standard/speculative decode.
     #[serde(default)]
     pub interactive_pp: bool,
+    /// Opt in to Stage-0 hybrid suffix / prompt-lookup drafting in front of DSpark5.
+    #[serde(default)]
+    pub hybrid_suffix_draft: bool,
     #[serde(default)]
     pub schedule_policy: SchedulePolicyKind,
     #[serde(default)]
@@ -233,6 +236,7 @@ impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
             interactive_pp: false,
+            hybrid_suffix_draft: false,
             schedule_policy: SchedulePolicyKind::Lpm,
             radix_eviction_policy: RadixEvictionPolicyKind::StateCost,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,

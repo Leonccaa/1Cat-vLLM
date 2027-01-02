@@ -4,7 +4,10 @@
 
 use std::fmt::Write;
 
-use onecat_engine::{L2StateMetrics, MfuCounters, SchedulerMetricsSnapshot, SpecTelemetryStats};
+use onecat_engine::{
+    EngineStats, HybridSuffixStats, L2StateMetrics, MfuCounters, SchedulerMetricsSnapshot,
+    SpecTelemetryStats,
+};
 use serde_json::{Value, json};
 
 /// Escapes a Prometheus label value per the text exposition format (`\`, `"`, and `\n`).
@@ -19,6 +22,64 @@ pub(crate) fn escape_prom_label(val: &str) -> String {
         }
     }
     out
+}
+
+/// Builds the `/v1/1cat/status` `model.speculative.hybrid_suffix` block when active.
+pub(crate) fn build_hybrid_suffix_status(hs: &HybridSuffixStats) -> Option<Value> {
+    hs.is_active().then(|| {
+        json!({
+            "enabled": hs.enabled,
+            "suffix_rounds": hs.suffix_rounds,
+            "suffix_draft_proposed": hs.suffix_draft_proposed,
+            "suffix_draft_accepted": hs.suffix_draft_accepted,
+            "suffix_accept_rate": hs.suffix_accept_rate(),
+            "dspark_only_rounds": hs.dspark_only_rounds,
+            "dspark_only_draft_proposed": hs.dspark_only_draft_proposed,
+            "dspark_only_draft_accepted": hs.dspark_only_draft_accepted,
+            "dspark_only_accept_rate": hs.dspark_only_accept_rate(),
+            "override_share": hs.override_share(),
+            "cooldown_skips": hs.cooldown_skips,
+        })
+    })
+}
+
+/// Builds the `/v1/1cat/status` `model.speculative` payload (preserving all legacy fields while
+/// exposing true draft acceptance rate, pre/post-truncation counts, active-K distribution,
+/// regular non-speculative decode separation, and optional hybrid suffix attribution).
+pub(crate) fn build_speculative_status(
+    spec_method: Option<&str>,
+    spec_dynamic: bool,
+    st: &EngineStats,
+) -> Option<Value> {
+    spec_method.filter(|_| st.mtp_steps > 0).map(|method| {
+        let mut obj = json!({
+            "method": method,
+            "num_speculative_tokens": st.mtp_steps,
+            "dynamic": spec_dynamic && st.mtp_steps > 1,
+            "rounds": st.mtp_rounds,
+            "spec_batch_rounds": st.spec.spec_batch_rounds,
+            "cost_samples_by_k": st.spec_cost_samples_by_k,
+            "cost_overrides": st.spec_cost_overrides,
+            "accepted_tokens": st.mtp_accepted_tokens,
+            "avg_accept_len": st.avg_accept_len,
+            "draft_proposed": st.spec.draft_proposed,
+            "draft_accepted": st.spec.draft_accepted,
+            "draft_delivered": st.spec.draft_delivered,
+            "verified_tokens": st.spec.verified_tokens,
+            "trimmed_tokens": st.spec.trimmed_tokens,
+            "draft_accept_rate": st.spec.draft_accept_rate(),
+            "draft_delivered_rate": st.spec.draft_delivered_rate(),
+            "rounds_by_k": st.spec.rounds_by_k,
+            "regular_decode_steps": st.spec.regular_decode_steps,
+            "regular_decode_tokens": st.spec.regular_decode_tokens,
+        });
+        if let Some(hs) = build_hybrid_suffix_status(&st.spec.hybrid_suffix)
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("hybrid_suffix".to_string(), hs);
+        }
+        obj
+    })
 }
 
 /// Builds the `/v1/1cat/status` `prefix_cache.l2_state` JSON payload when Premix L2 state tiering is active.
@@ -171,6 +232,36 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
         sp.regular_decode_tokens,
         regular_avg_step_s,
     );
+    let hs = &sp.hybrid_suffix;
+    if hs.is_active() {
+        let _ = write!(
+            out,
+            "# HELP onecat_spec_hybrid_suffix_rounds_total Cumulative speculative rounds overridden by hybrid suffix lookup.\n\
+             # TYPE onecat_spec_hybrid_suffix_rounds_total counter\n\
+             onecat_spec_hybrid_suffix_rounds_total{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_spec_hybrid_suffix_draft_proposed_total Draft tokens proposed on suffix-overridden rounds.\n\
+             # TYPE onecat_spec_hybrid_suffix_draft_proposed_total counter\n\
+             onecat_spec_hybrid_suffix_draft_proposed_total{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_spec_hybrid_suffix_draft_accepted_total Draft tokens accepted on suffix-overridden rounds.\n\
+             # TYPE onecat_spec_hybrid_suffix_draft_accepted_total counter\n\
+             onecat_spec_hybrid_suffix_draft_accepted_total{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_spec_hybrid_dspark_only_rounds_total Speculative rounds keeping DSpark5 untouched while hybrid suffix is active.\n\
+             # TYPE onecat_spec_hybrid_dspark_only_rounds_total counter\n\
+             onecat_spec_hybrid_dspark_only_rounds_total{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_spec_hybrid_dspark_only_draft_accepted_total Draft tokens accepted on pure-DSpark5 rounds while hybrid suffix is active.\n\
+             # TYPE onecat_spec_hybrid_dspark_only_draft_accepted_total counter\n\
+             onecat_spec_hybrid_dspark_only_draft_accepted_total{{model=\"{escaped}\"}} {}\n\
+             # HELP onecat_spec_hybrid_suffix_cooldown_skips_total Rounds where suffix lookup was skipped by per-slot miss cooldown.\n\
+             # TYPE onecat_spec_hybrid_suffix_cooldown_skips_total counter\n\
+             onecat_spec_hybrid_suffix_cooldown_skips_total{{model=\"{escaped}\"}} {}\n",
+            hs.suffix_rounds,
+            hs.suffix_draft_proposed,
+            hs.suffix_draft_accepted,
+            hs.dspark_only_rounds,
+            hs.dspark_only_draft_accepted,
+            hs.cooldown_skips,
+        );
+    }
 }
 
 /// Appends vLLM-compatible speculative-decoding draft/accepted token counters so

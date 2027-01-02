@@ -369,6 +369,17 @@ pub(super) fn pp_coordinator_loop(
         let allow_dspark = true;
         let step_offset = 0u64;
         let step_tokens = scheduled.input.num_tokens.max(0) as usize;
+        if pp_coord.hybrid_suffix_enabled() {
+            for (s, meta) in scheduled.seqs.iter().enumerate() {
+                if let Some(&slot) = scheduled.input.state_slots.get(s)
+                    && slot >= 0
+                    && !pp_coord.suffix_slot_matches_seq(slot, meta.seq_id)
+                    && let Some((prompt, generated)) = scheduler.active_seq_tokens(meta.seq_id)
+                {
+                    pp_coord.seed_suffix_slot(slot, meta.seq_id, prompt, generated);
+                }
+            }
+        }
 
         // Move large `StepInput` buffers (`block_table` up to 2+ MB at 256K C=32) into `wire`
         // without cloning; post-step commit only reads `scheduled.input.is_pure_decode` and
@@ -553,6 +564,7 @@ pub(super) fn pp_coordinator_loop(
             }
         }
 
+        spec_telemetry.hybrid_suffix = pp_coord.hybrid_suffix_stats();
         update_stats(
             &shared,
             &scheduler,

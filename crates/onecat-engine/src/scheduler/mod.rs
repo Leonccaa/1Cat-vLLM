@@ -791,6 +791,17 @@ impl ContinuousScheduler {
             .map(|s| s.generated_tokens.len())
     }
 
+    /// Borrows `(prompt_tokens, generated_tokens)` for an active sequence (`None` if absent).
+    #[inline]
+    pub fn active_seq_tokens(&self, seq_id: u64) -> Option<(&[i32], &[i32])> {
+        self.running.iter().find(|s| s.req.id == seq_id).map(|s| {
+            (
+                s.req.prompt_tokens.as_slice(),
+                s.generated_tokens.as_slice(),
+            )
+        })
+    }
+
     #[inline]
     pub(super) fn release_gdn_slot(&mut self, slot: i32) {
         if slot >= 0 {

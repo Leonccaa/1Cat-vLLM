@@ -20,6 +20,10 @@ pub(crate) struct SchedulerCliArgs {
     /// Short PP coalescing deadline and bounded prefill bursts for interactive serving.
     #[arg(long)]
     pub(crate) interactive_pp: bool,
+    /// Stage-0 hybrid suffix / prompt-lookup drafting layered in front of DSpark5 (extends
+    /// long-context recall beyond DSpark5's 256-token ring with zero extra GPU FLOPs).
+    #[arg(long)]
+    pub(crate) hybrid_suffix_draft: bool,
     /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
     #[arg(long, default_value = "lpm")]
     pub(crate) schedule_policy: String,
@@ -105,6 +109,7 @@ impl SchedulerCliArgs {
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,
+            hybrid_suffix_draft: self.hybrid_suffix_draft,
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(

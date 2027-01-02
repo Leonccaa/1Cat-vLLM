@@ -121,6 +121,9 @@ impl PpCoordinator {
             };
             match reply {
                 StageStepReply::Standard { tokens, logprobs } => {
+                    if is_output_step {
+                        self.record_suffix_step_tokens(&step, &tokens);
+                    }
                     return Ok(PpStepResult {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
@@ -149,12 +152,12 @@ impl PpCoordinator {
                             } else {
                                 0
                             };
-                            let mut d = [0i32; DSPARK_BLOCK_SIZE];
-                            d.copy_from_slice(
+                            self.stage_initial_dspark_draft(
+                                slot,
+                                last_pos,
+                                tokens[s],
                                 &drafts[s * DSPARK_BLOCK_SIZE..(s + 1) * DSPARK_BLOCK_SIZE],
                             );
-                            self.spec_slots[slot as usize].pending_drafts =
-                                Some((last_pos + 1, tokens[s], d));
                         }
                     }
                     return Ok(PpStepResult {
@@ -264,8 +267,9 @@ impl PpCoordinator {
                         results[i] = pr.accepted_tokens;
                         verify_lens[i] = pr.verify_len;
                         if let Some(d) = pr.new_drafts {
-                            self.spec_slots[slot as usize].pending_drafts =
-                                Some((pos + (acc_cnt as i32), last_tok, d));
+                            let st = &mut self.spec_slots[slot as usize];
+                            st.pending_drafts = Some((pos + (acc_cnt as i32), last_tok, d));
+                            st.pending_draft_origin = pr.new_draft_origin;
                         }
                         self.dspark_rounds += 1;
                         self.dspark_accepted_tokens += acc_cnt as u64;
@@ -502,18 +506,17 @@ impl PpCoordinator {
                         let next_tok = acc_slice[acc_cnt - 1];
                         let known_blocks = self.known_blocks_for_seq(&step, orig_i);
 
+                        let raw_drafts = Self::slice_verify_drafts(&new_drafts, vb, s_idx);
+                        let refined = self
+                            .finalize_verify_seq_drafts(slot, pos, mb_vk, acc_slice, raw_drafts);
                         {
                             let st = &mut self.spec_slots[slot as usize];
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
                             self.maintenance
                                 .queue_kv_copies(st.drain_ready_copies(known_blocks));
-                            if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
-                                let mut d = [0i32; DSPARK_BLOCK_SIZE];
-                                d.copy_from_slice(
-                                    &new_drafts[s_idx * DSPARK_BLOCK_SIZE
-                                        ..(s_idx + 1) * DSPARK_BLOCK_SIZE],
-                                );
+                            if let Some((d, origin)) = refined {
                                 st.pending_drafts = Some((next_pos, next_tok, d));
+                                st.pending_draft_origin = origin;
                             }
                         }
 
@@ -631,6 +634,7 @@ impl PpCoordinator {
                     }
                 };
                 for (&orig_i, tok) in plain_indices.iter().zip(toks) {
+                    self.record_suffix_decode_token(&step, orig_i, tok);
                     results[orig_i] = vec![tok];
                 }
                 if let Some(sub_lps) = sub_lps {
@@ -733,6 +737,7 @@ impl PpCoordinator {
                 }
             };
             for (&orig_i, tok) in standard_indices.iter().zip(decoded) {
+                self.record_suffix_decode_token(&step, orig_i, tok);
                 results[orig_i] = vec![tok];
             }
             if let Some(sub_lps) = sub_lps {

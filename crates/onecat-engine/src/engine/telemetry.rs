@@ -12,6 +12,8 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_cap
 use serde::Serialize;
 use tracing::{info, warn};
 
+use crate::pp_worker::HybridSuffixStats;
+
 use super::host_kv_slab::prefix_state_restore_note;
 use super::types::RankInitReport;
 
@@ -334,6 +336,8 @@ pub struct SpecTelemetryStats {
     pub regular_decode_wall_us: u64,
     /// Active sequence-count histogram for pure regular decode GPU steps (`1..=64`; `0` = `>64`).
     pub regular_decode_batch_hist: [u64; 65],
+    /// Stage-0 hybrid suffix / prompt-lookup attribution counters when `--hybrid-suffix-draft` is on.
+    pub hybrid_suffix: HybridSuffixStats,
 }
 
 impl Default for SpecTelemetryStats {
@@ -355,6 +359,7 @@ impl Default for SpecTelemetryStats {
             regular_decode_tokens: 0,
             regular_decode_wall_us: 0,
             regular_decode_batch_hist: [0; 65],
+            hybrid_suffix: HybridSuffixStats::default(),
         }
     }
 }
@@ -426,9 +431,6 @@ impl SpecTelemetryStats {
                 .delivered_tokens
                 .saturating_sub(before.delivered_tokens),
             trimmed_tokens: self.trimmed_tokens.saturating_sub(before.trimmed_tokens),
-            rounds_by_k: [0; 8],
-            batch_rounds_by_k: [0; 8],
-            spec_active_batch_hist: [0; 65],
             spec_round_wall_us: self
                 .spec_round_wall_us
                 .saturating_sub(before.spec_round_wall_us),
@@ -441,7 +443,8 @@ impl SpecTelemetryStats {
             regular_decode_wall_us: self
                 .regular_decode_wall_us
                 .saturating_sub(before.regular_decode_wall_us),
-            regular_decode_batch_hist: [0; 65],
+            hybrid_suffix: self.hybrid_suffix.delta(&before.hybrid_suffix),
+            ..Self::default()
         };
         for i in 0..8 {
             out.rounds_by_k[i] = self.rounds_by_k[i].saturating_sub(before.rounds_by_k[i]);

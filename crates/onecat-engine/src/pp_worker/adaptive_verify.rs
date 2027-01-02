@@ -5,6 +5,7 @@
 use onecat_models::PP_ASYNC_MAX_TOKENS;
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
+use super::suffix_draft::DraftOrigin;
 use super::wire::{
     PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,
 };
@@ -311,6 +312,7 @@ pub(super) struct PrefetchedVerifyResult {
     pub(super) expected_seed: u64,
     pub(super) accepted_tokens: Vec<i32>,
     pub(super) new_drafts: Option<[i32; DSPARK_BLOCK_SIZE]>,
+    pub(super) new_draft_origin: DraftOrigin,
     /// Positions the verify round that produced this result checked.
     pub(super) verify_len: usize,
 }
@@ -319,6 +321,8 @@ pub(super) struct PrefetchedVerifyResult {
 pub(super) struct SpecSlotState {
     /// Next 5 drafted tokens `[d1..d5]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
+    pub(super) pending_draft_origin: DraftOrigin,
+    pub(super) in_flight_draft_origin: DraftOrigin,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
     /// crossed ahead of scheduler allocation (up to `staging_per_slot` concurrent blocks).
     pub(super) staged_blocks: Vec<(usize, i32)>,
@@ -331,6 +335,8 @@ pub(super) struct SpecSlotState {
 impl SpecSlotState {
     pub(super) fn clear(&mut self) {
         self.pending_drafts = None;
+        self.pending_draft_origin = DraftOrigin::DsparkOnly;
+        self.in_flight_draft_origin = DraftOrigin::DsparkOnly;
         self.staged_blocks.clear();
         self.prefetched_result = None;
     }

@@ -30,6 +30,7 @@ pub use pd_wire::{
     PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse, PdStatusSnapshot,
     with_preferred_prefill_peer,
 };
+pub use pp_worker::HybridSuffixStats;
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
     RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, TurnStart, VisionImageInput,

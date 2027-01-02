@@ -624,3 +624,32 @@ fn context_budget_uses_remaining_context_by_default() {
         512
     );
 }
+
+#[test]
+fn speculative_status_exposes_hybrid_suffix_only_when_active() {
+    let mut stats = EngineStats {
+        mtp_steps: 5,
+        ..EngineStats::default()
+    };
+    let inactive = build_speculative_status(Some("dspark5"), true, &stats).unwrap();
+    assert!(inactive.get("hybrid_suffix").is_none());
+
+    stats.spec.hybrid_suffix = onecat_engine::HybridSuffixStats {
+        enabled: true,
+        suffix_rounds: 20,
+        suffix_draft_proposed: 80,
+        suffix_draft_accepted: 64,
+        dspark_only_rounds: 80,
+        dspark_only_draft_proposed: 320,
+        dspark_only_draft_accepted: 176,
+        cooldown_skips: 3,
+    };
+    let active = build_speculative_status(Some("dspark5"), true, &stats).unwrap();
+    let hs = active.get("hybrid_suffix").unwrap();
+    assert_eq!(hs["enabled"], true);
+    assert_eq!(hs["suffix_rounds"], 20);
+    assert!((hs["suffix_accept_rate"].as_f64().unwrap() - 0.80).abs() < 1e-6);
+    assert!((hs["dspark_only_accept_rate"].as_f64().unwrap() - 0.55).abs() < 1e-6);
+    assert!((hs["override_share"].as_f64().unwrap() - 0.20).abs() < 1e-6);
+    assert_eq!(hs["cooldown_skips"], 3);
+}

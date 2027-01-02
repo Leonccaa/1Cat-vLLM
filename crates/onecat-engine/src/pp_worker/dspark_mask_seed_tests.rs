@@ -15,6 +15,7 @@ use crate::engine::sampler::derive_seq_seed;
 use crate::pp_worker::PpStepResult;
 use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
 use crate::pp_worker::pipeline::advance_prelaunch_seed;
+use crate::pp_worker::suffix_draft::{DraftOrigin, HybridSuffixDrafter};
 use crate::pp_worker::wire::{
     REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
 };
@@ -178,6 +179,7 @@ impl TestCluster {
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
+            suffix_drafter: HybridSuffixDrafter::new(false, 4),
             dspark_rounds: 0,
             dspark_accepted_tokens: 0,
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
@@ -431,6 +433,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
         expected_seed: seed_b,
         accepted_tokens: vec![9999, 9998, 9997],
         new_drafts: None,
+        new_draft_origin: DraftOrigin::DsparkOnly,
         verify_len: 6,
     });
     let r3 = cluster.decode_step(&[0], &[77], 0.7, false, &[true], Vec::new());
@@ -450,6 +453,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
         expected_seed: seed_c,
         accepted_tokens: vec![8888, 8887],
         new_drafts: None,
+        new_draft_origin: DraftOrigin::DsparkOnly,
         verify_len: 6,
     });
     let r4 = cluster.decode_step(&[0], &[77], 0.7, false, &[false], vec![true]);

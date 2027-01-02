@@ -25,6 +25,7 @@ use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
+use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::wire::{
     PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
     TAG_SHUTDOWN, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame,
@@ -88,6 +89,7 @@ pub(crate) struct PpCoordinator {
     pub(super) maintenance: FrameMaintenance,
     pub(super) radix_tracker: DistributedRadixTracker,
     pub(super) bt_tx_sync: SlotBlockTableSync,
+    pub(super) suffix_drafter: HybridSuffixDrafter,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
     _dma_latency_guard: CpuDmaLatencyGuard,
@@ -293,10 +295,12 @@ impl PpCoordinator {
         let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
 
         let spec_dynamic = config.spec_dynamic && dspark_enabled;
+        let hybrid_suffix_draft = plan.scheduler.hybrid_suffix_draft && dspark_enabled;
         if dspark_enabled {
             info!(
                 pp_size,
                 spec_dynamic,
+                hybrid_suffix_draft,
                 verify_shapes = ?captured_verify_shapes,
                 usable_kv_blocks,
                 staging_base,
@@ -422,6 +426,7 @@ impl PpCoordinator {
                 maintenance: FrameMaintenance::default(),
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
                 bt_tx_sync: SlotBlockTableSync::default(),
+                suffix_drafter: HybridSuffixDrafter::new(hybrid_suffix_draft, num_spec_slots),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
                 _dma_latency_guard: dma_latency_guard,
@@ -444,6 +449,100 @@ impl PpCoordinator {
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
+    }
+
+    #[inline]
+    pub(crate) fn hybrid_suffix_enabled(&self) -> bool {
+        self.suffix_drafter.enabled()
+    }
+
+    #[inline]
+    pub(crate) fn suffix_slot_matches_seq(&self, slot: i32, seq_id: u64) -> bool {
+        self.suffix_drafter.slot_matches_seq(slot, seq_id)
+    }
+
+    pub(crate) fn seed_suffix_slot(
+        &mut self,
+        slot: i32,
+        seq_id: u64,
+        prompt: &[i32],
+        generated: &[i32],
+    ) {
+        self.suffix_drafter
+            .seed_slot(slot, seq_id, prompt, generated);
+    }
+
+    #[inline]
+    pub(crate) fn hybrid_suffix_stats(&self) -> HybridSuffixStats {
+        self.suffix_drafter.stats()
+    }
+
+    pub(super) fn record_suffix_step_tokens(&mut self, step: &PpStepWire, tokens: &[i32]) {
+        let b = step.input.num_seqs as usize;
+        for (s, &tok) in tokens.iter().enumerate().take(b) {
+            let slot = step.input.state_slots[s];
+            let end = step.input.query_start_loc[s + 1] as usize;
+            let last_pos = if end > 0 {
+                step.input.positions[end - 1]
+            } else {
+                0
+            };
+            if slot >= 0 && last_pos >= 0 {
+                self.suffix_drafter
+                    .append_at(slot, (last_pos as usize) + 1, &[tok]);
+            }
+        }
+    }
+
+    pub(super) fn stage_initial_dspark_draft(
+        &mut self,
+        slot: i32,
+        last_pos: i32,
+        token: i32,
+        raw: &[i32],
+    ) {
+        let mut d = [0i32; DSPARK_BLOCK_SIZE];
+        d.copy_from_slice(raw);
+        if last_pos >= 0 {
+            self.suffix_drafter
+                .append_at(slot, (last_pos as usize) + 1, &[token]);
+        }
+        let origin = self.suffix_drafter.refine_draft(slot, &mut d);
+        let st = &mut self.spec_slots[slot as usize];
+        st.pending_drafts = Some((last_pos + 1, token, d));
+        st.pending_draft_origin = origin;
+    }
+
+    #[inline]
+    pub(super) fn record_suffix_decode_token(
+        &mut self,
+        step: &PpStepWire,
+        orig_i: usize,
+        tok: i32,
+    ) {
+        let slot = step.input.state_slots[orig_i];
+        let pos = step.input.positions[orig_i];
+        if slot >= 0 && pos >= 0 {
+            self.suffix_drafter
+                .append_at(slot, (pos as usize) + 1, &[tok]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn slice_verify_drafts(
+        new_drafts: &[i32],
+        vb: usize,
+        s_idx: usize,
+    ) -> Option<[i32; DSPARK_BLOCK_SIZE]> {
+        if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
+            let mut d = [0i32; DSPARK_BLOCK_SIZE];
+            d.copy_from_slice(
+                &new_drafts[s_idx * DSPARK_BLOCK_SIZE..(s_idx + 1) * DSPARK_BLOCK_SIZE],
+            );
+            Some(d)
+        } else {
+            None
+        }
     }
 
     /// Reads the pending DSpark-5 initial draft tokens generated for `slot` at the end of prefill
@@ -470,6 +569,7 @@ impl PpCoordinator {
             return;
         }
         self.bt_tx_sync.release_slot(slot);
+        self.suffix_drafter.clear_slot(slot);
         let st = &mut self.spec_slots[slot as usize];
         st.clear();
         st.pending_drafts = Some((pos, first_token, drafts));
@@ -496,6 +596,7 @@ impl PpCoordinator {
         if slot >= 0 && (slot as usize) < self.spec_slots.len() {
             self.spec_slots[slot as usize].clear();
         }
+        self.suffix_drafter.clear_slot(slot);
         self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
             self.maintenance.queue_delta(delta);
@@ -561,6 +662,21 @@ impl PpCoordinator {
                 avg_accept_len = format!("{avg:.2}"),
                 "DSpark5 PP speculative summary"
             );
+            let hs = self.suffix_drafter.stats();
+            if hs.is_active() {
+                info!(
+                    suffix_rounds = hs.suffix_rounds,
+                    suffix_accept_rate =
+                        format!("{:.1}%", hs.suffix_accept_rate().unwrap_or(0.0) * 100.0),
+                    dspark_only_rounds = hs.dspark_only_rounds,
+                    dspark_only_accept_rate = format!(
+                        "{:.1}%",
+                        hs.dspark_only_accept_rate().unwrap_or(0.0) * 100.0
+                    ),
+                    cooldown_skips = hs.cooldown_skips,
+                    "DSpark5 hybrid suffix drafter summary"
+                );
+            }
         }
         for sock in &mut self.peer_streams {
             let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
